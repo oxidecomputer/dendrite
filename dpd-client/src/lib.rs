@@ -15,6 +15,10 @@ pub use common::{
     ROLLBACK_FAILURE_ERROR_CODE,
 };
 
+pub use dpd_types_versions::latest::addr::RouterIfaceIpAddr;
+pub use dpd_types_versions::latest::addr::RouterIfaceIpAddrErr;
+pub use dpd_types_versions::latest::addr::RouterIfaceIpv4Addr;
+pub use dpd_types_versions::latest::addr::RouterIfaceIpv6Addr;
 pub use dpd_types_versions::latest::fault::Fault;
 pub use dpd_types_versions::latest::link::LinkState;
 pub use dpd_types_versions::latest::mcast::{
@@ -78,7 +82,7 @@ progenitor::generate_api!(
         MulticastGroupMember = {derives = [Eq, Hash] },
     },
     crates = {
-        "oxnet" = "0.1.0",
+        "oxnet" = "0.1.7",
     },
     // Replace the generated newtypes for these validated types with the
     // server's own set. Clients can then apply the same checks when
@@ -101,6 +105,9 @@ progenitor::generate_api!(
         PortPrbsMode = crate::PortPrbsMode,
         PortSpeed = crate::PortSpeed,
         ReceiverPower = crate::ReceiverPower,
+        RouterIfaceIpAddr = crate::RouterIfaceIpAddr,
+        RouterIfaceIpv4Addr = crate::RouterIfaceIpv4Addr,
+        RouterIfaceIpv6Addr = crate::RouterIfaceIpv6Addr,
         UnderlayMulticastIpv6 = crate::UnderlayMulticastIpv6,
         Vni = crate::Vni,
     },

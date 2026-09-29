@@ -13,13 +13,15 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 
-use oxnet::UnicastLinkLocalIpv6Addr;
+use dpd_types::addr::RouterIfaceIpv4Addr;
+use dpd_types::addr::RouterIfaceIpv6Addr;
 use rand::Rng;
 use rand::RngCore;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-use crate::addr::RouterIfaceIpAddr;
+use dpd_types::addr::RouterIfaceIpAddr;
+use oxnet::UnicastLinkLocalIpv6Addr;
 
 pub mod retry;
 pub use crate::fname;
@@ -95,22 +97,20 @@ impl IpRng {
     }
 
     /// Calls [`IpRng::unique_ipv4`] until rolling an address that
-    /// satisfies [`RouterIfaceIpAddr`].
-    pub fn routable_ipv4(&mut self) -> Ipv4Addr {
+    /// satisfies [`RouterIfaceIpv4Addr`].
+    pub fn routable_ipv4(&mut self) -> RouterIfaceIpv4Addr {
         loop {
-            let addr = self.unique_ipv4();
-            if RouterIfaceIpAddr::try_new(addr.into()).is_ok() {
+            if let Ok(addr) = RouterIfaceIpv4Addr::try_new(self.unique_ipv4()) {
                 return addr;
             }
         }
     }
 
     /// Calls [`IpRng::unique_ipv6`] until rolling an address that
-    /// satisfies [`RouterIfaceIpAddr`].
-    pub fn routable_ipv6(&mut self) -> Ipv6Addr {
+    /// satisfies [`RouterIfaceIpv6Addr`].
+    pub fn routable_ipv6(&mut self) -> RouterIfaceIpv6Addr {
         loop {
-            let addr = self.unique_ipv6();
-            if RouterIfaceIpAddr::try_new(addr.into()).is_ok() {
+            if let Ok(addr) = RouterIfaceIpv6Addr::try_new(self.unique_ipv6()) {
                 return addr;
             }
         }
@@ -162,7 +162,9 @@ mod util_tests {
     use std::collections::HashSet;
     use std::net::IpAddr;
 
-    use crate::addr::RouterIfaceIpAddr;
+    use dpd_types::addr::RouterIfaceIpAddr;
+
+    use crate::addr::IpAddrLike;
     use crate::test_utils::IpRng;
 
     /// Basic check on unique ipv6 address generation.
@@ -181,11 +183,8 @@ mod util_tests {
         let ct = 100;
         let addrs: HashSet<IpAddr> = (0..ct)
             .flat_map(|_| {
-                [
-                    IpAddr::V4(rng.routable_ipv4()),
-                    IpAddr::V6(rng.routable_ipv6()),
-                ]
-                .into_iter()
+                [rng.routable_ipv4().to_ip(), rng.routable_ipv6().to_ip()]
+                    .into_iter()
             })
             .collect();
 

@@ -465,8 +465,8 @@ impl convert::From<common::table::TableError> for DpdError {
     }
 }
 
-impl convert::From<common::addr::RouterIfaceIpAddrErr> for DpdError {
-    fn from(err: common::addr::RouterIfaceIpAddrErr) -> Self {
+impl convert::From<dpd_types::addr::RouterIfaceIpAddrErr> for DpdError {
+    fn from(err: dpd_types::addr::RouterIfaceIpAddrErr) -> Self {
         DpdError::Invalid(format!(
             "Conversion failed to RouterIfaceIpAddrErr: {err:?}"
         ))

@@ -4,6 +4,7 @@
 //
 // Copyright 2026 Oxide Computer Company
 
+pub mod addr;
 pub mod arp;
 pub mod attached_subnet;
 pub mod counters;
