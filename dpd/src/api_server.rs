@@ -17,6 +17,8 @@ use std::sync::Arc;
 use asic::tofino_asic::serdes;
 #[cfg(feature = "tofino_asic")]
 use asic::tofino_asic::stats;
+use common::addr::IpAddrLike;
+use common::addr::RouterIfaceIpAddr;
 use dpd_types::arp::{
     ArpEntry, ArpToken, Ipv4ArpParam, Ipv4Token, Ipv6ArpParam, Ipv6Token,
 };
@@ -95,16 +97,18 @@ use common::ports::TxEq;
 #[cfg(any(feature = "softnpu", feature = "tofino_asic"))]
 use common::ports::TxEqSwHw;
 
+use crate::addr::AsicAddrIface;
+use crate::addr::OptTag;
+use crate::addr::SyncAddrMap;
 use crate::attached_subnet;
 use crate::counters;
-use crate::link;
 use crate::mcast;
 use crate::nat;
 use crate::oxstats;
 use crate::rpw::Task;
 use crate::switch_port::FixedSideDevice;
 use crate::types::DpdError;
-use crate::{Switch, arp, loopback, ports, route};
+use crate::{Switch, arp, ports, route};
 use common::attached_subnet::AttachedSubnetEntry;
 use common::nat::IpNat;
 use common::network::{InstanceTarget, MacAddr, NatTarget};
@@ -874,19 +878,8 @@ impl DpdApi for DpdApiImpl {
         let path = path.into_inner();
         let port_id = path.port_id;
         let link_id = path.link_id;
-
-        #[cfg(not(feature = "chaos"))]
-        let src = link::Source::Config;
-
-        // Let chaos tests inspect SDE state to detect divergences
-        // with link soft state. I question why this isn't the default
-        // behavior, but flagging this saves that conversation for
-        // another day.
-        #[cfg(feature = "chaos")]
-        let src = link::Source::Switch;
-
         switch
-            .link_enabled(port_id, link_id, src)
+            .link_enabled(port_id, link_id)
             .map(HttpResponseOk)
             .map_err(|e| e.into())
     }
@@ -1105,12 +1098,19 @@ impl DpdApi for DpdApiImpl {
                 DpdError::Invalid("Invalid page limit".to_string()).into()
             );
         };
+
+        // TODO::cory: include tag in pagination token.
         let addr = match &pagination.page {
             WhichPage::First(..) => None,
-            WhichPage::Next(Ipv4Token { ip }) => Some(*ip),
+            WhichPage::Next(Ipv4Token { ip }) => Some((IpAddr::V4(*ip), "")),
         };
-        let entries =
-            switch.list_ipv4_addresses(port_id, link_id, addr, limit)?;
+        let entries = switch.list_ip_addresses(
+            port_id,
+            link_id,
+            addr,
+            limit,
+            |addr, tag| Ipv4Entry { addr: *addr, tag: tag.to_string() },
+        )?;
         ResultsPage::new(
             entries,
             &EmptyScanParams {},
@@ -1125,14 +1125,17 @@ impl DpdApi for DpdApiImpl {
         entry: TypedBody<Ipv4Entry>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let switch: &Switch = rqctx.context();
-        let path = path.into_inner();
-        let port_id = path.port_id;
-        let link_id = path.link_id;
+        let LinkPath { port_id, link_id } = path.into_inner();
         let entry = entry.into_inner();
-        switch
-            .create_ipv4_address(port_id, link_id, entry)
-            .map(|_| HttpResponseUpdatedNoContent())
-            .map_err(|e| e.into())
+        let addr = entry.addr.to_ip().try_into()?;
+
+        switch.link_update(port_id, link_id, |link| {
+            let iface = link.asic_addr_iface();
+            switch.addrs.create_addr(switch, iface, addr, entry.tag)?;
+            Ok(())
+        })?;
+
+        Ok(HttpResponseUpdatedNoContent())
     }
 
     async fn link_ipv4_reset(
@@ -1144,7 +1147,7 @@ impl DpdApi for DpdApiImpl {
         let port_id = path.port_id;
         let link_id = path.link_id;
         switch
-            .reset_ipv4_addresses(port_id, link_id)
+            .reset_addresses::<Ipv4Addr>(port_id, link_id)
             .map(|_| HttpResponseUpdatedNoContent())
             .map_err(|e| e.into())
     }
@@ -1154,14 +1157,21 @@ impl DpdApi for DpdApiImpl {
         path: Path<LinkIpv4Path>,
     ) -> Result<HttpResponseDeleted, HttpError> {
         let switch: &Switch = rqctx.context();
-        let path = path.into_inner();
-        let port_id = path.port_id;
-        let link_id = path.link_id;
-        let address = path.address;
-        switch
-            .delete_ipv4_address(port_id, link_id, address)
-            .map(|_| HttpResponseDeleted())
-            .map_err(|e| e.into())
+        let LinkIpv4Path { port_id, link_id, address } = path.into_inner();
+        let address = address.to_ip().try_into()?;
+
+        switch.link_update(port_id, link_id, |link| {
+            let iface_id = link.asic_addr_iface();
+            switch.addrs.delete_addr(
+                switch,
+                iface_id,
+                address,
+                &OptTag::Any,
+            )?;
+            Ok(())
+        })?;
+
+        Ok(HttpResponseDeleted())
     }
 
     async fn link_ipv6_list(
@@ -1180,12 +1190,19 @@ impl DpdApi for DpdApiImpl {
                 DpdError::Invalid("Invalid page limit".to_string()).into()
             );
         };
+        // TODO::cory: include tag in pagination token.
         let addr = match &pagination.page {
             WhichPage::First(..) => None,
-            WhichPage::Next(Ipv6Token { ip }) => Some(*ip),
+            WhichPage::Next(Ipv6Token { ip }) => Some((IpAddr::V6(*ip), "")),
         };
-        let entries =
-            switch.list_ipv6_addresses(port_id, link_id, addr, limit)?;
+        let entries = switch.list_ip_addresses(
+            port_id,
+            link_id,
+            addr,
+            limit,
+            |a: &Ipv6Addr, tag| Ipv6Entry { addr: *a, tag: tag.to_string() },
+        )?;
+
         ResultsPage::new(
             entries,
             &EmptyScanParams {},
@@ -1200,14 +1217,17 @@ impl DpdApi for DpdApiImpl {
         entry: TypedBody<Ipv6Entry>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let switch: &Switch = rqctx.context();
-        let path = path.into_inner();
-        let port_id = path.port_id;
-        let link_id = path.link_id;
+        let LinkPath { port_id, link_id } = path.into_inner();
         let entry = entry.into_inner();
-        switch
-            .create_ipv6_address(port_id, link_id, entry)
-            .map(|_| HttpResponseUpdatedNoContent())
-            .map_err(|e| e.into())
+        let addr = entry.addr.to_ip().try_into()?;
+
+        switch.link_update(port_id, link_id, |link| {
+            let iface = link.asic_addr_iface();
+            switch.addrs.create_addr(switch, iface, addr, entry.tag)?;
+            Ok(())
+        })?;
+
+        Ok(HttpResponseUpdatedNoContent())
     }
 
     async fn link_ipv6_reset(
@@ -1219,7 +1239,7 @@ impl DpdApi for DpdApiImpl {
         let port_id = path.port_id;
         let link_id = path.link_id;
         switch
-            .reset_ipv6_addresses(port_id, link_id)
+            .reset_addresses::<Ipv6Addr>(port_id, link_id)
             .map(|_| HttpResponseUpdatedNoContent())
             .map_err(|e| e.into())
     }
@@ -1229,14 +1249,21 @@ impl DpdApi for DpdApiImpl {
         path: Path<LinkIpv6Path>,
     ) -> Result<HttpResponseDeleted, HttpError> {
         let switch: &Switch = rqctx.context();
-        let path = path.into_inner();
-        let port_id = path.port_id;
-        let link_id = path.link_id;
-        let address = path.address;
-        switch
-            .delete_ipv6_address(port_id, link_id, address)
-            .map(|_| HttpResponseDeleted())
-            .map_err(|e| e.into())
+        let LinkIpv6Path { port_id, link_id, address } = path.into_inner();
+        let address = address.to_ip().try_into()?;
+
+        switch.link_update(port_id, link_id, |link| {
+            let iface_id = link.asic_addr_iface();
+            switch.addrs.delete_addr(
+                switch,
+                iface_id,
+                address,
+                &OptTag::Any,
+            )?;
+            Ok(())
+        })?;
+
+        Ok(HttpResponseDeleted())
     }
 
     async fn link_mac_get(
@@ -1317,13 +1344,19 @@ impl DpdApi for DpdApiImpl {
     async fn loopback_ipv4_list(
         rqctx: RequestContext<Arc<Switch>>,
     ) -> Result<HttpResponseOk<Vec<Ipv4Entry>>, HttpError> {
-        let switch: &Switch = rqctx.context();
-        let addrs = match switch.loopback.lock() {
-            Ok(loopback_data) => {
-                loopback_data.v4_addrs.iter().cloned().collect()
-            }
-            Err(e) => return Err(HttpError::for_internal_error(e.to_string())),
-        };
+        let addrs = rqctx
+            .context()
+            .addrs
+            .get()
+            .read()
+            .unwrap()
+            .iter_by_iface(AsicAddrIface::Loopback)
+            .flat_map(|(addr, tags)| {
+                tags.iter()
+                    .map(move |tag| Ipv4Entry { addr, tag: tag.to_string() })
+            })
+            .collect();
+
         Ok(HttpResponseOk(addrs))
     }
 
@@ -1332,9 +1365,16 @@ impl DpdApi for DpdApiImpl {
         val: TypedBody<Ipv4Entry>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let switch: &Switch = rqctx.context();
-        let addr = val.into_inner();
+        let entry = val.into_inner();
+        let addr = RouterIfaceIpAddr::try_new(entry.addr.to_ip())
+            .map_err(DpdError::from)?;
 
-        loopback::add_loopback_ipv4(switch, &addr)?;
+        switch.addrs.set_addr(
+            switch,
+            AsicAddrIface::Loopback,
+            addr.into(),
+            entry.tag,
+        )?;
 
         Ok(HttpResponseUpdatedNoContent {})
     }
@@ -1343,23 +1383,36 @@ impl DpdApi for DpdApiImpl {
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<LoopbackIpv4Path>,
     ) -> Result<HttpResponseDeleted, HttpError> {
-        let switch: &Switch = rqctx.context();
-        let addr = path.into_inner();
-        loopback::delete_loopback_ipv4(switch, &addr.ipv4)
-            .map(|_| HttpResponseDeleted())
-            .map_err(HttpError::from)
+        let switch = rqctx.context();
+        let addr = RouterIfaceIpAddr::try_new(path.into_inner().ipv4.to_ip())
+            .map_err(DpdError::from)?;
+
+        switch.addrs.clear_addr(
+            switch,
+            AsicAddrIface::Loopback,
+            addr.into(),
+            &OptTag::Any,
+        )?;
+
+        Ok(HttpResponseDeleted())
     }
 
     async fn loopback_ipv6_list(
         rqctx: RequestContext<Arc<Switch>>,
     ) -> Result<HttpResponseOk<Vec<Ipv6Entry>>, HttpError> {
-        let switch: &Switch = rqctx.context();
-        let addrs = match switch.loopback.lock() {
-            Ok(loopback_data) => {
-                loopback_data.v6_addrs.iter().cloned().collect()
-            }
-            Err(e) => return Err(HttpError::for_internal_error(e.to_string())),
-        };
+        let addrs = rqctx
+            .context()
+            .addrs
+            .get()
+            .read()
+            .unwrap()
+            .iter_by_iface(AsicAddrIface::Loopback)
+            .flat_map(|(addr, tags)| {
+                tags.iter()
+                    .map(move |tag| Ipv6Entry { addr, tag: tag.to_string() })
+            })
+            .collect();
+
         Ok(HttpResponseOk(addrs))
     }
 
@@ -1368,9 +1421,16 @@ impl DpdApi for DpdApiImpl {
         val: TypedBody<Ipv6Entry>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let switch: &Switch = rqctx.context();
-        let addr = val.into_inner();
+        let entry = val.into_inner();
+        let addr = RouterIfaceIpAddr::try_new(entry.addr.to_ip())
+            .map_err(DpdError::from)?;
 
-        loopback::add_loopback_ipv6(switch, &addr)?;
+        switch.addrs.set_addr(
+            switch,
+            AsicAddrIface::Loopback,
+            addr.into(),
+            entry.tag,
+        )?;
 
         Ok(HttpResponseUpdatedNoContent {})
     }
@@ -1379,11 +1439,18 @@ impl DpdApi for DpdApiImpl {
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<LoopbackIpv6Path>,
     ) -> Result<HttpResponseDeleted, HttpError> {
-        let switch: &Switch = rqctx.context();
-        let addr = path.into_inner();
-        loopback::delete_loopback_ipv6(switch, &addr.ipv6)
-            .map(|_| HttpResponseDeleted())
-            .map_err(HttpError::from)
+        let switch = rqctx.context();
+        let addr = RouterIfaceIpAddr::try_new(path.into_inner().ipv6.to_ip())
+            .map_err(DpdError::from)?;
+
+        switch.addrs.clear_addr(
+            switch,
+            AsicAddrIface::Loopback,
+            addr.into(),
+            &OptTag::Any,
+        )?;
+
+        Ok(HttpResponseDeleted())
     }
 
     async fn nat_ipv6_addresses_list(
@@ -1697,7 +1764,7 @@ impl DpdApi for DpdApiImpl {
         route::reset_ipv4_tag(switch, &tag).await;
         route::reset_ipv6_tag(switch, &tag).await;
         switch
-            .clear_link_addresses(Some(&tag))
+            .clear_link_addresses(&OptTag::exact(&tag))
             .map(|_| HttpResponseUpdatedNoContent())
             .map_err(|e| e.into())
     }
@@ -1721,7 +1788,7 @@ impl DpdApi for DpdApiImpl {
             error!(switch.log, "failed to reset route data: {:?}", e);
             err = Some(e);
         }
-        if let Err(e) = switch.clear_link_state() {
+        if let Err(e) = switch.clear_link_addresses(&OptTag::Any) {
             error!(switch.log, "failed to clear all link state: {:?}", e);
             err = Some(e);
         }
@@ -1828,9 +1895,10 @@ impl DpdApi for DpdApiImpl {
         let query = query.into_inner();
         let port_id = path.port_id;
         let settings = body.into_inner();
+        let tag = query.tag.as_deref().unwrap_or("");
 
         switch
-            .apply_port_settings(port_id, settings, query.tag)
+            .apply_port_settings(port_id, settings, tag)
             .await
             .map(HttpResponseOk)
             .map_err(HttpError::from)
@@ -1839,15 +1907,14 @@ impl DpdApi for DpdApiImpl {
     async fn port_settings_clear(
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<PortIdPathParams>,
-        query: Query<PortSettingsTag>,
+        _query: Query<PortSettingsTag>,
     ) -> Result<HttpResponseOk<PortSettings>, HttpError> {
         let switch = rqctx.context();
         let path = path.into_inner();
-        let query = query.into_inner();
         let port_id = path.port_id;
 
         switch
-            .clear_port_settings(port_id, query.tag)
+            .clear_port_settings(port_id)
             .await
             .map(HttpResponseOk)
             .map_err(HttpError::from)
@@ -1862,9 +1929,10 @@ impl DpdApi for DpdApiImpl {
         let path = path.into_inner();
         let query = query.into_inner();
         let port_id = path.port_id;
+        let tag = query.tag.as_deref().unwrap_or("");
 
         switch
-            .get_port_settings(port_id, query.tag)
+            .get_port_settings(port_id, tag)
             .await
             .map(HttpResponseOk)
             .map_err(HttpError::from)
@@ -2769,24 +2837,31 @@ pub(crate) fn build_info() -> BuildInfo {
     }
 }
 
-impl From<&crate::link::Link> for LinkSettings {
-    fn from(l: &crate::link::Link) -> Self {
-        let mut addrs: HashSet<IpAddr> = HashSet::new();
-        for a in &l.ipv4 {
-            addrs.insert(a.addr.into());
-        }
-        for a in &l.ipv6 {
-            addrs.insert(a.addr.into());
-        }
+impl crate::link::Link {
+    /// Creates a serializable [`LinkSettings`] representation with the
+    /// current link state and this tag's resources.
+    ///
+    /// These serialized link settings never include a link local
+    /// address. That's managed separately.
+    pub fn settings(&self, amap: &SyncAddrMap, tag: &str) -> LinkSettings {
+        let addrs: HashSet<IpAddr> = amap
+            .get()
+            .read()
+            .unwrap()
+            .iter_by_iface::<RouterIfaceIpAddr>(self.asic_addr_iface())
+            .filter(|(_, tags)| tags.contains(tag))
+            .map(|(addr, _)| addr.to_ip())
+            .collect();
+
         LinkSettings {
             params: LinkCreate {
-                lane: Some(l.link_id),
-                speed: l.config.speed,
-                fec: l.config.fec,
-                autoneg: l.config.autoneg,
-                kr: l.config.kr,
-                tx_eq: l.tx_eq,
-                allow_ddm_traffic: l.config.allow_ddm_traffic,
+                lane: Some(self.link_id),
+                speed: self.config.speed,
+                fec: self.config.fec,
+                autoneg: self.config.autoneg,
+                kr: self.config.kr,
+                tx_eq: self.tx_eq,
+                allow_ddm_traffic: self.config.allow_ddm_traffic,
             },
             addrs,
         }

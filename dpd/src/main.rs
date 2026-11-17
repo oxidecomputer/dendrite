@@ -36,6 +36,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::time::Duration;
 use tokio::time::sleep;
 
+use crate::addr::SyncAddrMap;
 use crate::macaddrs::BaseMac;
 use crate::port_map::SidecarRevision;
 use crate::rpw::WorkflowServer;
@@ -56,6 +57,7 @@ cfg_if::cfg_if! {
     }
 }
 
+mod addr;
 mod api_server;
 mod arp;
 mod attached_subnet;
@@ -65,7 +67,6 @@ mod dhcpv6;
 mod fault;
 mod freemap;
 mod link;
-mod loopback;
 mod macaddrs;
 mod mcast;
 mod nat;
@@ -192,7 +193,7 @@ pub struct Switch {
     pub arp: Mutex<arp::ArpData>,
     pub nat: nat::Nat,
     pub attached_subnet: Mutex<attached_subnet::AttachedSubnetData>,
-    pub loopback: Mutex<loopback::LoopbackData>,
+    pub addrs: SyncAddrMap,
     pub identifiers: Mutex<Option<SwitchIdentifiers>>,
     pub oximeter_producer: Mutex<Option<oximeter_producer::Server>>,
     pub oximeter_meta: Mutex<Option<OximeterMetadata>>,
@@ -301,9 +302,9 @@ impl Switch {
             counters,
             routes: TokioMutex::new(route_data),
             arp: Mutex::new(arp::init()),
+            addrs: SyncAddrMap::default(),
             nat: nat::Nat::new(),
             attached_subnet: Mutex::new(attached_subnet::init()),
-            loopback: Mutex::new(loopback::init()),
             switch_ports,
             identifiers: Mutex::new(None),
             oximeter_producer: Mutex::new(None),

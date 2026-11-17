@@ -36,20 +36,14 @@ fn mac_set_common(
 ) -> DpdResult<()> {
     let match_key = MacMatchKey { port };
     let action_data = MacAction::Rewrite { mac };
-
-    match s.table_entry_add(type_, &match_key, &action_data) {
-        Ok(_) => {
-            info!(s.log, "set mac on {port} in table {type_}: {mac}",);
-            Ok(())
-        }
-        Err(e) => {
+    s.table_entry_set(type_, &match_key, &action_data)
+        .inspect(|()| info!(s.log, "set mac on {port} in table {type_}: {mac}"))
+        .inspect_err(|e| {
             error!(
                 s.log,
                 "set mac on {port} in table {type_}: {mac} failed: {e:?}",
-            );
-            Err(e)
-        }
-    }
+            )
+        })
 }
 
 fn mac_clear_common(s: &Switch, type_: TableType, port: u16) -> DpdResult<()> {
@@ -68,8 +62,6 @@ fn mac_clear_common(s: &Switch, type_: TableType, port: u16) -> DpdResult<()> {
 }
 
 /// Add a new entry to the MAC table.
-///
-/// An error is returned if the entry already exists.
 pub fn mac_set(s: &Switch, port: u16, mac: MacAddr) -> DpdResult<()> {
     mac_set_common(s, TableType::PortMacAddress, port, mac)
 }
