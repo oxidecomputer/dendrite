@@ -4,7 +4,6 @@
 //
 // Copyright 2026 Oxide Computer Company
 
-use slog::debug;
 use slog::error;
 use slog::info;
 
@@ -37,44 +36,25 @@ fn mac_set_common(
 ) -> DpdResult<()> {
     let match_key = MacMatchKey { port };
     let action_data = MacAction::Rewrite { mac };
-
-    match s.table_entry_add(type_, &match_key, &action_data) {
-        Ok(_) => {
-            info!(s.log, "set mac on {port} in table {type_}: {mac}",);
-            Ok(())
-        }
-        Err(e) => {
+    s.table_entry_set(type_, &match_key, &action_data)
+        .inspect(|()| info!(s.log, "set mac on {port} in table {type_}: {mac}"))
+        .inspect_err(|e| {
             error!(
                 s.log,
                 "set mac on {port} in table {type_}: {mac} failed: {e:?}",
-            );
-            Err(e)
-        }
-    }
+            )
+        })
 }
 
 fn mac_clear_common(s: &Switch, type_: TableType, port: u16) -> DpdResult<()> {
-    let match_key = MacMatchKey { port };
-
-    match s.table_entry_del(type_, &match_key) {
-        Ok(_) => {
-            info!(s.log, "cleared mac on {port} in table {type_}",);
-            Ok(())
-        }
-        Err(e @ DpdError::Switch(aal::AsicError::Missing(_))) => {
-            debug!(s.log, "no mac on {port} in table {type_} to clear");
-            Err(e)
-        }
-        Err(e) => {
-            error!(s.log, "clear mac on {port} in table {type_} failed: {e:?}",);
-            Err(e)
-        }
-    }
+    s.table_entry_clear(type_, &MacMatchKey { port })
+        .inspect(|()| info!(s.log, "cleared mac on {port} in table {type_}"))
+        .inspect_err(|e| {
+            error!(s.log, "clear mac on {port} in table {type_} failed: {e:?}")
+        })
 }
 
 /// Add a new entry to the MAC table.
-///
-/// An error is returned if the entry already exists. Use `mac_update` instead.
 pub fn mac_set(s: &Switch, port: u16, mac: MacAddr) -> DpdResult<()> {
     mac_set_common(s, TableType::PortMacAddress, port, mac)
 }
@@ -105,8 +85,6 @@ pub fn reset(s: &Switch) -> DpdResult<()> {
 }
 
 /// Add a new entry to the MAC table.
-///
-/// An error is returned if the entry already exists. Use `mac_update` instead.
 pub fn mcast_mac_set(s: &Switch, port: u16, mac: MacAddr) -> DpdResult<()> {
     mac_set_common(s, TableType::PortMacAddressMcast, port, mac)
 }
