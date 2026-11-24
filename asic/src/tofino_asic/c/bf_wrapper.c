@@ -144,6 +144,7 @@ bfw_init_ctx(const char *devpath, const char *p4_dir,
 	ctx->conf_file = conffile;
 	ctx->init_mode = BF_DEV_INIT_COLD;
 	ctx->running_in_background = 1;;
+	ctx->server_listen_local_only = 1;
 
 	if (devpath != NULL) {
 		ctx->kernel_pkt = 1;
