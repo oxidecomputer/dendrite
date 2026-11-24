@@ -471,12 +471,13 @@ pub fn init(switch: &mut Switch) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "chaos"))]
+#[cfg(all(test, feature = "tofino_stub"))]
 mod chaos_tests {
     use std::net::Ipv4Addr;
 
     use aal_macros::{ActionParse, MatchParse};
-    use asic::chaos::{CallRange, TableOp};
+    use asic::tofino_stub::CallRange;
+    use asic::tofino_stub::table::TableOp;
     use common::network::MacAddr;
 
     use super::*;

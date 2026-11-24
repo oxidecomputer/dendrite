@@ -8,9 +8,11 @@ use aal::{AsicError, AsicResult};
 use common::table::TableType;
 use serde::{Deserialize, Serialize};
 
-use super::{Handle, McOp, TableOp};
+use super::StubHandle;
+use super::TableOp;
+use super::mcast::McOp;
 
-/// An inclusive range of call numbers used for multicast fault injection.
+/// An inclusive range of call numbers used for targeted fault injection.
 ///
 /// Each operation is counted starting from 1. `last: None` means no upper
 /// bound is set. For example, `first: 3, last: None` forces call 3 and
@@ -38,7 +40,8 @@ impl CallRange {
 
 /// A fault injected on an operation, failing the calls within its
 /// [`CallRange`].
-pub(super) struct Fault {
+#[derive(Debug)]
+pub(crate) struct Fault {
     /// Calls counted against this fault so far.
     calls: u64,
     /// The call numbers that fail.
@@ -53,9 +56,9 @@ impl Fault {
     }
 }
 
-impl Handle {
+impl StubHandle {
     pub(super) fn check_mc_fault(&self, op: McOp) -> AsicResult<()> {
-        if self.config.mc_config.unsupported.contains(&op) {
+        if self.chaos_config.mc_config.unsupported.contains(&op) {
             return Err(AsicError::OperationUnsupported);
         }
 
@@ -75,7 +78,10 @@ impl Handle {
             return Err(err(op.to_string()));
         }
 
-        self.config.mc_config.chaos(op).unfurled(&self.log, &op.to_string())
+        self.chaos_config
+            .mc_config
+            .chaos(op)
+            .unfurled(&self.log, &op.to_string())
     }
 
     pub fn inject_mc_faults(&self, op: McOp, range: CallRange) {

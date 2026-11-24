@@ -4,12 +4,20 @@
 //
 // Copyright 2026 Oxide Computer Company
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::btree_map;
 
-use aal::{AsicError, AsicResult};
+use aal::AsicId;
+use serde::Deserialize;
+use serde::Serialize;
 
+use aal::AsicError;
+use aal::AsicResult;
+
+#[derive(Debug, Default)]
 pub struct McGroupData {
-    groups: HashMap<u16, HashSet<u16>>,
+    groups: BTreeMap<u16, BTreeSet<AsicId>>,
 }
 
 fn no_group(group_id: u16) -> AsicError {
@@ -71,15 +79,15 @@ impl McGroupData {
     }
 
     /// Create a multicast domain.
-    #[allow(clippy::map_entry)]
     pub fn domain_create(&mut self, group_id: u16) -> AsicResult<()> {
-        if self.groups.contains_key(&group_id) {
-            Err(AsicError::Exists(format!(
+        match self.groups.entry(group_id) {
+            btree_map::Entry::Occupied(_) => Err(AsicError::Exists(format!(
                 "multicast group {group_id} already exists"
-            )))
-        } else {
-            self.groups.insert(group_id, HashSet::new());
-            Ok(())
+            ))),
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(BTreeSet::new());
+                Ok(())
+            }
         }
     }
 
@@ -113,6 +121,43 @@ impl McGroupData {
     }
 }
 
-pub fn init() -> McGroupData {
-    McGroupData { groups: HashMap::new() }
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McOp {
+    McPortCount,
+    McPortList,
+    McPortAdd,
+    McPortRemove,
+    McGroupCreate,
+    McGroupDestroy,
+    McGroupsCount,
+    McSetMaxNodes,
+    McDestroyDetached,
+}
+
+impl std::fmt::Display for McOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::McPortCount => "mc_port_count",
+            Self::McPortList => "mc_port_list",
+            Self::McPortAdd => "mc_port_add",
+            Self::McPortRemove => "mc_port_remove",
+            Self::McGroupCreate => "mc_group_create",
+            Self::McGroupDestroy => "mc_group_destroy",
+            Self::McGroupsCount => "mc_groups_count",
+            Self::McSetMaxNodes => "mc_set_max_nodes",
+            Self::McDestroyDetached => "mc_destroy_detached",
+        })
+    }
 }

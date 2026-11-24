@@ -58,10 +58,10 @@ pub enum TableType {
     Counter(crate::counters::CounterId),
 }
 
-/// Returns a vec of all the normal table types.  This will not include the
+/// Returns all the normal table types. This will not include the
 /// tables used to collect counter data, which are managed separately.
-pub fn get_table_types() -> Vec<TableType> {
-    vec![
+pub fn get_table_types() -> impl ExactSizeIterator<Item = TableType> {
+    [
         TableType::RouteIdxIpv4,
         TableType::RouteFwdIpv4,
         TableType::RouteIdxIpv6,
@@ -90,6 +90,7 @@ pub fn get_table_types() -> Vec<TableType> {
         TableType::McastEgressDecapPorts,
         TableType::McastEgressPortMapping,
     ]
+    .into_iter()
 }
 
 // This is the name that will be displayed in the log and presented to the user.

@@ -1018,9 +1018,9 @@ mod tests {
     }
 }
 
-/// Rollback tests driven by the `chaos` ASIC backend, which fails table and
+/// Rollback tests driven by a `chaos` config, which fails table and
 /// ASIC operations at configured probabilities.
-#[cfg(all(test, feature = "chaos"))]
+#[cfg(all(test, feature = "tofino_stub"))]
 mod chaos_tests {
     use std::{
         collections::BTreeMap,
@@ -1029,7 +1029,9 @@ mod chaos_tests {
     };
 
     use aal::AsicId;
-    use asic::chaos::{CallRange, McOp, TableOp};
+    use asic::tofino_stub::mcast::McOp;
+    use asic::tofino_stub::table::TableOp;
+    use asic::tofino_stub::{CallRange, chaos::Chaos};
     use common::{
         network::{MacAddr, NatTarget, Vni, multicast_mac_addr},
         ports::RearPort,
@@ -1450,10 +1452,8 @@ mod chaos_tests {
             config.asic_config.table_entry_del.values.insert(source_table, 1.0);
         }
 
-        config.asic_config.mc_config.mc_group_destroy =
-            asic::chaos::Chaos::new(1.0);
-        config.asic_config.mc_config.mc_port_remove =
-            asic::chaos::Chaos::new(1.0);
+        config.asic_config.mc_config.mc_group_destroy = Chaos::new(1.0);
+        config.asic_config.mc_config.mc_port_remove = Chaos::new(1.0);
 
         let (switch, logs) = chaos_switch(config);
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
@@ -5374,8 +5374,7 @@ mod chaos_tests {
     #[test]
     fn test_reset_tag_underlay_failure_after_externals() {
         let mut config = Config::default();
-        config.asic_config.mc_config.mc_group_destroy =
-            asic::chaos::Chaos::new(1.0);
+        config.asic_config.mc_config.mc_group_destroy = Chaos::new(1.0);
 
         let (switch, logs) = chaos_switch(config);
         let tag = "reset-tag-failure-test";
@@ -5919,8 +5918,7 @@ mod chaos_tests {
         for port_remove_fails in [false, true] {
             let mut config = Config::default();
             if port_remove_fails {
-                config.asic_config.mc_config.mc_port_remove =
-                    asic::chaos::Chaos::new(1.0);
+                config.asic_config.mc_config.mc_port_remove = Chaos::new(1.0);
             }
 
             let (switch, logs) = chaos_switch(config);
@@ -6105,8 +6103,7 @@ mod chaos_tests {
     #[test]
     fn test_del_underlay_destroy_failure_keeps_group_usable() {
         let mut config = Config::default();
-        config.asic_config.mc_config.mc_group_destroy =
-            asic::chaos::Chaos::new(1.0);
+        config.asic_config.mc_config.mc_group_destroy = Chaos::new(1.0);
 
         let (switch, logs) = chaos_switch(config);
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
@@ -6238,8 +6235,7 @@ mod chaos_tests {
     #[test]
     fn test_underlay_unchanged_update_restore_failure_keeps_members() {
         let mut config = Config::default();
-        config.asic_config.mc_config.mc_port_remove =
-            asic::chaos::Chaos::new(1.0);
+        config.asic_config.mc_config.mc_port_remove = Chaos::new(1.0);
 
         let (switch, logs) = chaos_switch(config);
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
