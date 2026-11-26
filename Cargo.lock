@@ -961,6 +961,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "clap",
  "dpd-types",
  "oxnet",
  "rand 0.9.3",

@@ -6,13 +6,15 @@
 
 //! Configuration for `dpd`.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 
 use crate::types::DpdResult;
 
 #[cfg(target_os = "illumos")]
 use common::illumos::smf;
-use common::{SmfError, SmfResult, network::MacAddr};
+use common::{
+    SmfError, SmfResult, asic::AsicTarget, logging::LogFormat, network::MacAddr,
+};
 
 #[cfg(feature = "softnpu")]
 use asic::softnpu::AsicConfig;
@@ -23,6 +25,106 @@ use asic::tofino_stub::AsicConfig;
 #[cfg(target_os = "illumos")]
 use std::str::FromStr;
 use uuid::Uuid;
+
+/// DPD config inputs by both SMF and CLI.
+#[derive(Debug, Clone, clap::Args)]
+pub struct Common {
+    /// The packet switching device DPD will search for and manage.
+    #[clap(short, long)]
+    pub asic: AsicTarget,
+
+    /// If set, where the log should be written.
+    /// If not set, the log goes to stdout.
+    #[clap(long)]
+    pub log_file: Option<PathBuf>,
+
+    /// Output log info in unstructured text or json
+    #[clap(long)]
+    pub log_format: LogFormat,
+
+    /// Where to find the config info for the ports that should
+    /// be created automatically at startup.
+    #[clap(long)]
+    pub port_config: Option<PathBuf>,
+
+    /// Test/debug lever to set the base MAC address used for all ports
+    /// on the switch. Normal operation retrieves this info from the SP FRUID.
+    //
+    // See [`Switch::fetch_base_mac_from_sp`] for more info.
+    #[clap(long)]
+    pub mac_base: Option<MacAddr>,
+}
+
+// TODO::cory: resume merging these config pieces together.
+// The mac_base change should get a separate note.
+
+/*
+#[derive(Debug, Default, Parser)]
+#[clap(name = "dpd")]
+struct Opt {
+    /// file defining the ports to configure at startup
+    #[clap(long)]
+    port_config: Option<String>,
+
+    // TODO-completeness: This will ultimately go away in the product, or be
+    // ignored, as the value will ideally be determined from the FRUID data in
+    // the Sidecar itself.
+    /// Revision of the Sidecar which Dendrite will manage
+    #[cfg_attr(not(feature = "tofino_asic"), allow(dead_code))]
+    #[clap(long)]
+    sidecar_revision: Option<SidecarRevision>,
+
+    /// IP addresses and ports on which to expose the API server
+    #[clap(long)]
+    listen_addresses: Option<Vec<SocketAddr>>,
+
+    /// path to the tofino device
+    #[cfg(feature = "tofino_asic")]
+    #[clap(long)]
+    device_path: Option<String>,
+
+    /// path to the the chaos testing configuration
+    #[cfg(feature = "tofino_stub")]
+    #[clap(long)]
+    chaos_config: Option<String>,
+
+    // NOTE: This should never be set to something other than the default
+    // `sidecar0` in the product.
+    /// IP interface over which to communicate with
+    /// the Hubris transceivers task for controlling
+    /// QSFP modules
+    #[cfg_attr(not(feature = "tofino_asic"), allow(dead_code))]
+    #[clap(long)]
+    transceiver_interface: Option<String>,
+
+    /// Mechanism for controlling SoftNPU emulated switch
+    #[cfg(feature = "softnpu")]
+    #[clap(long)]
+    softnpu_management: Option<asic::softnpu::mgmt::SoftnpuManagement>,
+
+    /// Path to UNIX domain socket to use for communicating with asic
+    #[cfg(feature = "softnpu")]
+    #[clap(long)]
+    uds_path: Option<String>,
+
+    /// Enable RPW services
+    #[clap(long)]
+    enable_rpw: bool,
+
+    /// IP address and port of nexus server
+    #[clap(long)]
+    nexus_address: Option<SocketAddr>,
+
+    /// IP address and port of MGS server.
+    #[structopt(long)]
+    mgs_address: Option<SocketAddr>,
+
+    /// If enabled, dpd will monitor and manipulate interrupts
+    /// from the ASIC.
+    #[clap(long = "interrupts")]
+    enable_interrupts: bool,
+}
+*/
 
 /// The Config structure captures all of the run-time settings that can
 /// controlled by SMF properties when run as an SMF service, or command-line
