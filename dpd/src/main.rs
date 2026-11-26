@@ -16,7 +16,8 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::Parser;
+use common::asic::AsicTarget;
 use dpd_types::link::LinkCreate;
 use dpd_types::link::LinkId;
 use dpd_types::oxstats::OximeterMetadata;
@@ -86,22 +87,19 @@ mod version;
 
 /// dataplane controller for oxide switch
 #[derive(Debug, Parser)]
-pub struct Cli {
-    #[command(subcommand)]
-    args: Args,
-}
-
-#[derive(Debug, Subcommand)]
 #[clap(name = "dpd")]
-pub(crate) enum Args {
+enum Cli {
     /// Run the Dendrite API server.
     Run(Box<Opt>),
 }
 
-/// dataplane controller for oxide switch
 #[derive(Debug, Default, Parser)]
 #[clap(name = "dpd")]
-pub(crate) struct Opt {
+struct Opt {
+    /// The packet switching device DPD will search for and manage.
+    #[clap(short, long)]
+    asic: AsicTarget,
+
     /// send log data to the named file rather than stdout
     #[clap(long)]
     log_file: Option<String>,
@@ -843,8 +841,8 @@ async fn sidecar_main(mut switch: Switch) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    match cli.args {
-        Args::Run(opt) => oxide_tokio_rt::run(run_dpd(*opt)),
+    match cli {
+        Cli::Run(opt) => oxide_tokio_rt::run(run_dpd(*opt)),
     }
 }
 

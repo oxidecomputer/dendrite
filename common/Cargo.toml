@@ -10,6 +10,7 @@ test-utils = []
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+clap.workspace = true
 dpd-types.workspace = true
 oxnet.workspace = true
 rand.workspace = true

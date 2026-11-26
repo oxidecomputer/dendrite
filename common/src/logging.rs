@@ -6,9 +6,10 @@
 
 use std::str::FromStr;
 
+use clap::ValueEnum;
 use slog::{Drain, o};
 
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy, ValueEnum)]
 pub enum LogFormat {
     Human,
     Json,
