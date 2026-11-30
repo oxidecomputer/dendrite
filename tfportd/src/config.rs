@@ -103,16 +103,14 @@ impl Default for Config {
 
 #[cfg(target_os = "illumos")]
 pub(crate) fn update_from_smf(config: &mut Config) -> SmfResult<()> {
-    let scf = ::smf::Scf::new()
-        .map_err(|e| SmfError::FailedToCreateScfHandle(format!("{e:?}")))?;
+    let scf = ::smf::Scf::new().map_err(SmfError::FailedToCreateScfHandle)?;
 
-    let instance = scf
-        .get_self_instance()
-        .map_err(|e| SmfError::FailedToGetInstance(format!("{e:?}")))?;
+    let instance =
+        scf.get_self_instance().map_err(SmfError::FailedToGetInstance)?;
 
     let snapshot = instance
         .get_running_snapshot()
-        .map_err(|e| SmfError::FailedToGetRunningSnapshot(format!("{e:?}")))?;
+        .map_err(SmfError::FailedToGetRunningSnapshot)?;
 
     // All the properties relevant to us fall under the "config" property group
     let snapshot = match snapshot.get_pg("config").map_err(|e| {

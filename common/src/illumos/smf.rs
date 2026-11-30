@@ -8,6 +8,8 @@
 //!  Illumos-based systems, including refreshing and updating configuration from
 //!  SMF.
 
+use std::str::FromStr;
+
 use crate::{SmfError, SmfResult};
 use smf::PropertyGroup;
 
@@ -36,7 +38,7 @@ pub fn get_properties(
                 .map_err(|e| {
                     SmfError::InvalidConversion(
                         name.to_string(),
-                        format!("{e:?}"),
+                        format!("Conversion to type String failed: {e:?}"),
                     )
                 })?;
             if value != DEFAULT_EMPTY_VALUE {
@@ -64,6 +66,48 @@ pub fn get_property(
         1 => Ok(values.pop()),
         _ => Err(SmfError::MultipleValues(name.to_string())),
     }
+}
+
+/// Convenience wrapper for [`get_property`] that returns
+/// [`SmfError::InvalidProperty`] if the value at this property
+/// is present and cannot parse into `T`.
+pub fn get_property_as<T>(
+    config: &PropertyGroup,
+    name: &str,
+) -> SmfResult<Option<T>>
+where
+    T: FromStr,
+    <T as FromStr>::Err: std::fmt::Debug,
+{
+    let Some(prop) = self::get_property(config, name)? else {
+        return Ok(None);
+    };
+    let val = prop.parse().map_err(|e| {
+        SmfError::InvalidConversion(name.to_string(), format!(
+            r#"Invalid SMF value at "{name}". Property "{prop}" could not parse into type {}: {e:?}"#,
+            std::any::type_name::<T>()
+        ))
+    })?;
+    Ok(Some(val))
+}
+
+/// Convenience wrapper for [`get_property_as`] that returns
+/// [`SmfError::MissingValues`] if the value at this property
+/// is not found.
+pub fn get_property_as_some<T>(
+    config: &PropertyGroup,
+    name: &str,
+) -> SmfResult<T>
+where
+    T: FromStr,
+    <T as FromStr>::Err: std::fmt::Debug,
+{
+    self::get_property_as(config, name)?.ok_or_else(|| {
+        SmfError::MissingValues(
+            name.to_string(),
+            format!("A value for field {name:?} is required"),
+        )
+    })
 }
 
 /// Given a snapshot of the smf settings, find the "address" property and

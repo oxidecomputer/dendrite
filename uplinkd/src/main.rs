@@ -672,7 +672,7 @@ async fn main_impl() -> anyhow::Result<()> {
     let opts = Opt::parse();
 
     let mut global = Global {
-        log: common::logging::init("uplinkd", &opts.log_file, opts.log_format)?,
+        log: common::logging::init("uplinkd", opts.log_file, opts.log_format)?,
         ipadm_works: opts.ipadm,
         desired: BTreeMap::new(),
         current: BTreeMap::new(),

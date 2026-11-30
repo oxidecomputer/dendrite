@@ -1348,7 +1348,7 @@ mod tests {
         fn new() -> Self {
             let log = common::logging::init(
                 "route-test",
-                &None,
+                None,
                 common::logging::LogFormat::Human,
             )
             .expect("test logger");

@@ -269,7 +269,7 @@ async fn main_impl() -> anyhow::Result<()> {
     const CLIENT_NAME: &str = "tfportd";
     let log = common::logging::init(
         CLIENT_NAME,
-        &config.log_file,
+        config.log_file.as_deref(),
         config.log_format,
     )?;
     let client_state = ClientState {

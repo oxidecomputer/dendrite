@@ -29,7 +29,7 @@ impl FromStr for LogFormat {
 
 pub fn init(
     name: &'static str,
-    log_file: &Option<String>,
+    log_file: Option<impl AsRef<str>>,
     log_format: LogFormat,
 ) -> anyhow::Result<slog::Logger> {
     let drain = match log_file {
@@ -38,7 +38,7 @@ pub fn init(
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(log_file)?;
+                .open(log_file.as_ref())?;
             match log_format {
                 LogFormat::Json => {
                     let drain =

@@ -236,7 +236,7 @@ impl FreeMap {
 #[cfg(test)]
 fn new_freemap(size: u16) -> FreeMap {
     let log =
-        common::logging::init("test", &None, common::logging::LogFormat::Human)
+        common::logging::init("test", None, common::logging::LogFormat::Human)
             .unwrap();
     let log = std::sync::Arc::new(log);
     let mut map = FreeMap::new(&log, "test");

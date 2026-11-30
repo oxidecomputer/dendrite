@@ -50,7 +50,7 @@
     <propval name='sled_model' type='astring' value='unknown' />
     <propval name='sled_revision' type='astring' value='unknown' />
     <propval name='sled_serial' type='astring' value='unknown' />
-    <propval name='board_rev' type='astring' value='unknown' />
+    <propval name='board_rev' type='astring' value='B' />
     <propval name='dev_path' type='astring' value='unknown' />
     <propval name='mac_base' type='astring' value='unknown' />
     <propval name='port_config' type='astring' value='unknown' />

@@ -54,8 +54,7 @@
     <propval name='port_config' type='astring' value='unknown' />
     <propval name='mgmt' type='astring' value='unknown' />
     <propval name='uds_path' type='astring' value='unknown' />
-    <propval name='front_ports' type='astring' value='unknown' />
-    <propval name='rear_ports' type='astring' value='unknown' />
+    <propval name='board_rev' type='astring' value='Soft_1_1' />
     <propval name='enable_rpw' type='astring' value='true' />
     <propval name='nexus_address' type='astring' value='unknown' />
   </property_group>
