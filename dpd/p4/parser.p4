@@ -145,7 +145,7 @@ parser IngressParser(
 
 		transition select(hdr.ipv4.dst_addr[31:28]) {
 			4w0xe: set_mcast_ipv4;
-			default: goto_proto_ipv4;
+			default: eval_ipv4_fragment;
 		}
 	}
 
@@ -158,7 +158,7 @@ parser IngressParser(
 		transition select(hdr.ipv4.ttl) {
 			8w0: invalidate_ttl;
 			8w1: mcast_ttl_exceeded;
-			default: goto_proto_ipv4;
+			default: eval_ipv4_fragment;
 		}
 	}
 
@@ -172,6 +172,32 @@ parser IngressParser(
 
 	state mcast_ttl_exceeded {
 		meta.drop_reason = DROP_MULTICAST_TTL_EXCEEDED;
+		meta.dropped = true;
+		transition accept;
+	}
+
+	// Policy: Sidecar drops fragmented IPv4 traffic.
+	//
+	// The first fragment of an IPv4 packet may have an L4 header, whereas
+	// subsequent fragments do not. Operations like NAT that use an L4 port
+	// thus require tracking state from the first fragment to route later
+	// fragments. We are not in a position to support this case and don't
+	// want fragments in the remaining cases.
+	//
+	// Encapsulated fragments are dropped separately by OPTE.
+	//
+	// While it may be possible to parse an inner L4 header for the first
+	// (hypothetical) encapsulated fragment, parsing all fragments
+	// identically is more natural for policy enforcement.
+	state eval_ipv4_fragment {
+		transition select(hdr.ipv4.mf, hdr.ipv4.frag_offset) {
+			(1w0, 13w0): goto_proto_ipv4;
+			default: drop_fragment;
+		}
+	}
+
+	state drop_fragment {
+		meta.drop_reason = DROP_IPV4_FRAGMENT;
 		meta.dropped = true;
 		transition accept;
 	}
@@ -455,10 +481,15 @@ parser IngressParser(
 
 	state parse_inner_ipv4 {
 		pkt.extract(hdr.inner_ipv4);
-		transition select(hdr.inner_ipv4.protocol) {
-			IPPROTO_TCP: parse_inner_tcp;
-			IPPROTO_UDP: parse_inner_udp;
-			IPPROTO_ICMP: parse_inner_icmp;
+
+		transition select(
+			hdr.inner_ipv4.protocol,
+			hdr.inner_ipv4.mf,
+			hdr.inner_ipv4.frag_offset
+		) {
+			(IPPROTO_TCP, 1w0, 13w0): parse_inner_tcp;
+			(IPPROTO_UDP, 1w0, 13w0): parse_inner_udp;
+			(IPPROTO_ICMP, 1w0, 13w0): parse_inner_icmp;
 			default: accept;
 		}
 	}
@@ -563,10 +594,14 @@ parser EgressParser(
 	state parse_ipv4 {
 		pkt.extract(hdr.ipv4);
 
-		transition select(hdr.ipv4.protocol) {
-			IPPROTO_ICMP: parse_icmp;
-			IPPROTO_TCP: parse_tcp;
-			IPPROTO_UDP: parse_udp;
+		transition select(
+			hdr.ipv4.protocol,
+			hdr.ipv4.mf,
+			hdr.ipv4.frag_offset
+		) {
+			(IPPROTO_ICMP, 1w0, 13w0): parse_icmp;
+			(IPPROTO_TCP, 1w0, 13w0): parse_tcp;
+			(IPPROTO_UDP, 1w0, 13w0): parse_udp;
 			default: accept;
 		}
 	}
@@ -694,9 +729,14 @@ parser EgressParser(
 
 	state parse_inner_ipv4 {
 		pkt.extract(hdr.inner_ipv4);
-		transition select(hdr.inner_ipv4.protocol) {
-			IPPROTO_TCP: parse_inner_tcp;
-			IPPROTO_UDP: parse_inner_udp;
+
+		transition select(
+			hdr.inner_ipv4.protocol,
+			hdr.inner_ipv4.mf,
+			hdr.inner_ipv4.frag_offset
+		) {
+			(IPPROTO_TCP, 1w0, 13w0): parse_inner_tcp;
+			(IPPROTO_UDP, 1w0, 13w0): parse_inner_udp;
 			default: accept;
 		}
 	}
