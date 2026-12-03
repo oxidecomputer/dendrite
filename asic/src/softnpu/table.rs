@@ -89,6 +89,10 @@ impl TableOps<Handle> for Table {
         self.size
     }
 
+    fn occupancy(&self, _hdl: &Handle) -> AsicResult<u32> {
+        Err(AsicError::OperationUnsupported)
+    }
+
     fn clear(&self, _hdl: &Handle) -> AsicResult<()> {
         //TODO implement in softnpu
         Ok(())

@@ -306,7 +306,7 @@
       },
       "put": {
         "summary": "Add a mapping to an internal target for an external subnet address.",
-        "description": "These identify the gimlet on which a guest is running, and gives OPTE the information it needs to  identify the guest VM that uses the external subnet.",
+        "description": "The target identifies the gimlet on which a guest is running, and gives OPTE the information it needs to identify the guest VM that uses the external subnet.",
         "operationId": "attached_subnet_create",
         "parameters": [
           {
@@ -1249,7 +1249,7 @@
     "/multicast/external-groups": {
       "post": {
         "summary": "Create an external-only multicast group configuration.",
-        "description": "External-only groups carry either IPv4 or IPv6 traffic and share their NAT target's replication groups. Any admitted IPv6 scope can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs specifically to the internal multicast API.\n\nThe group address determines whether the group is any-source (ASM) or source-specific (SSM). An SSM group requires at least one exact source.\n\nThese groups have no member subscribers, as membership lives only on the underlay group mapped to by the required NAT target.\n\nThe NAT target must reference an existing underlay group. The underlay group cannot already be referenced by another external group.",
+        "description": "External-only groups carry either IPv4 or IPv6 traffic and share their NAT target's replication groups. Any IPv6 scope from 3 through f can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs specifically to the internal multicast API.\n\nThe group address determines whether the group is any-source (ASM) or source-specific (SSM). An SSM group requires at least one exact source.\n\nThese groups have no member subscribers, as membership lives only on the underlay group mapped to by the required NAT target.\n\nThe NAT target must reference an existing underlay group. The underlay group cannot already be referenced by another external group.",
         "operationId": "multicast_group_create_external",
         "requestBody": {
           "content": {
@@ -1284,7 +1284,7 @@
     "/multicast/external-groups/{group_ip}": {
       "put": {
         "summary": "Update an external-only multicast group configuration for a given group IP address.",
-        "description": "External-only groups carry IPv4 or IPv6 traffic and share their NAT target's replication groups. Any admitted IPv6 scope can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs to the internal multicast API.\n\nThe path address must be a valid external multicast address.\n\nOmitting `sources` preserves the group's existing source filter.\n\nThe `tag` query parameter must match the group's existing tag. The NAT target must reference an existing underlay group. The underlay group cannot be referenced by another external group.",
+        "description": "External-only groups carry IPv4 or IPv6 traffic and share their NAT target's replication groups. Any IPv6 scope from 3 through f can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs to the internal multicast API.\n\nThe path address must be a valid external multicast address.\n\nOmitting `sources` preserves the group's existing source filter.\n\nThe `tag` query parameter must match the group's existing tag. The NAT target must reference an existing underlay group. The underlay group cannot be referenced by another external group.",
         "operationId": "multicast_group_update_external",
         "parameters": [
           {
@@ -1435,8 +1435,8 @@
         }
       },
       "delete": {
-        "summary": "Delete a multicast group configuration by IP address (API version 4+).",
-        "description": "All groups have tags (auto-generated if not provided at creation). The tag query parameter must match the group's existing tag.",
+        "summary": "Delete a multicast group configuration by IP address.",
+        "description": "The `tag` query parameter must match the group's existing tag.",
         "operationId": "multicast_group_delete",
         "parameters": [
           {
@@ -1530,7 +1530,7 @@
       },
       "delete": {
         "summary": "Delete all multicast groups (and associated routes) with a given tag.",
-        "description": "This is idempotent: if no groups exist with the given tag, the operation returns success (the desired end state of \"no groups with this tag\" is achieved). Use this endpoint for bulk cleanup of all groups associated with a specific client or component.",
+        "description": "Succeeds when no group has the tag.",
         "operationId": "multicast_reset_by_tag",
         "parameters": [
           {
@@ -1798,7 +1798,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Ipv4NatResultsPage"
+                  "$ref": "#/components/schemas/IpNatipv4ResultsPage"
                 }
               }
             }
@@ -1817,7 +1817,7 @@
     },
     "/nat/ipv4/{ipv4}/{low}": {
       "get": {
-        "summary": "Get the external->internal NAT mapping for the given address/port",
+        "summary": "Get the NAT mapping for an external IPv4 address and starting L3 port.",
         "operationId": "nat_ipv4_get",
         "parameters": [
           {
@@ -1898,7 +1898,7 @@
     },
     "/nat/ipv4/{ipv4}/{low}/{high}": {
       "put": {
-        "summary": "Add an external->internal NAT mapping for the given address/port range",
+        "summary": "Add a NAT mapping for an external IPv4 address and L3 port range.",
         "description": "This maps an external IPv4 address and L3 port range to:  - A sled's IPv6 address  - The destination NIC's MAC address  - A Geneve VNI\n\nThese identify the sled on which a guest is running, and give OPTE the information it needs to identify the guest VM that uses the external IPv4 address and port range when making connections outside of an Oxide rack.",
         "operationId": "nat_ipv4_create",
         "parameters": [
@@ -2060,7 +2060,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Ipv6NatResultsPage"
+                  "$ref": "#/components/schemas/IpNatipv6ResultsPage"
                 }
               }
             }
@@ -2079,8 +2079,7 @@
     },
     "/nat/ipv6/{ipv6}/{low}": {
       "get": {
-        "summary": "Get the external->internal NAT mapping for the given address and starting L3",
-        "description": "port.",
+        "summary": "Get the NAT mapping for an external IPv6 address and starting L3 port.",
         "operationId": "nat_ipv6_get",
         "parameters": [
           {
@@ -2161,8 +2160,8 @@
     },
     "/nat/ipv6/{ipv6}/{low}/{high}": {
       "put": {
-        "summary": "Add an external->internal NAT mapping for the given address and L3 port",
-        "description": "range.\n\nThis maps an external IPv6 address and L3 port range to:  - A gimlet's IPv6 address  - A gimlet's MAC address  - A Geneve VNI\n\nThese identify the gimlet on which a guest is running, and gives OPTE the information it needs to  identify the guest VM that uses the external IPv6 and port range when making connections outside of an Oxide rack.",
+        "summary": "Add a NAT mapping for an external IPv6 address and L3 port range.",
+        "description": "This maps an external IPv6 address and L3 port range to:  - A gimlet's IPv6 address  - A gimlet's MAC address  - A Geneve VNI\n\nThese identify the gimlet on which a guest is running, and give OPTE the information it needs to identify the guest VM that uses the external IPv6 and port range when making connections outside of an Oxide rack.",
         "operationId": "nat_ipv6_create",
         "parameters": [
           {
@@ -6496,7 +6495,7 @@
         ]
       },
       "ExternalMulticastIp": {
-        "description": "A validated IP address for a customer-visible overlay multicast group.\n\nThe overlay multicast group is the address guests can send to and join, e.g. `233.252.0.1` or `ff0e::1`, and spans both address families. Its rack-internal underlay mapping is validated separately via `UnderlayMulticastIpv6`, with a 1:1 mapping between the two.\n\nEncoded as an IP address string.\n\nRequests are rejected if the address is not multicast, uses a reserved, interface-local, or link-local IPv6 scope, falls within the IPv4 local network control block (`224.0.0.0/24`) or the `ff04::/64` underlay subnet, is a reserved base or SSM null address, or carries malformed prefix-based or embedded-RP flags.",
+        "description": "A validated IP address for a customer-visible overlay multicast group.\n\nThe overlay multicast group is the address guests can send to and join, e.g. `233.252.0.1` or `ff0e::1`, and spans both address families. Its rack-internal underlay mapping is validated separately via `UnderlayMulticastIpv6`, with a 1:1 mapping between the two.\n\nEncoded as an IP address string.\n\nRequests are rejected if the address is not multicast, uses a reserved, interface-local, or link-local IPv6 scope, falls within the IPv4 local network control block (`224.0.0.0/24`) or the `ff04::/64` underlay subnet, is a reserved base or SSM null address, or contains malformed prefix-based or embedded-RP flags.",
         "type": "string",
         "format": "ip"
       },
@@ -6862,6 +6861,106 @@
           "vni"
         ]
       },
+      "IpNatipv4": {
+        "description": "Represents an IPv4 or IPv6 NAT reservation.",
+        "type": "object",
+        "properties": {
+          "external": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "high": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0
+          },
+          "low": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0
+          },
+          "target": {
+            "$ref": "#/components/schemas/NatTarget"
+          }
+        },
+        "required": [
+          "external",
+          "high",
+          "low",
+          "target"
+        ]
+      },
+      "IpNatipv4ResultsPage": {
+        "description": "A single page of results",
+        "type": "object",
+        "properties": {
+          "items": {
+            "description": "list of items on this page of results",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IpNatipv4"
+            }
+          },
+          "next_page": {
+            "nullable": true,
+            "description": "token used to fetch the next page of results (if any)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "IpNatipv6": {
+        "description": "Represents an IPv4 or IPv6 NAT reservation.",
+        "type": "object",
+        "properties": {
+          "external": {
+            "type": "string",
+            "format": "ipv6"
+          },
+          "high": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0
+          },
+          "low": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0
+          },
+          "target": {
+            "$ref": "#/components/schemas/NatTarget"
+          }
+        },
+        "required": [
+          "external",
+          "high",
+          "low",
+          "target"
+        ]
+      },
+      "IpNatipv6ResultsPage": {
+        "description": "A single page of results",
+        "type": "object",
+        "properties": {
+          "items": {
+            "description": "list of items on this page of results",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IpNatipv6"
+            }
+          },
+          "next_page": {
+            "nullable": true,
+            "description": "token used to fetch the next page of results (if any)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
       "IpNet": {
         "x-rust-type": {
           "crate": "oxnet",
@@ -6955,56 +7054,6 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Ipv4Entry"
-            }
-          },
-          "next_page": {
-            "nullable": true,
-            "description": "token used to fetch the next page of results (if any)",
-            "type": "string"
-          }
-        },
-        "required": [
-          "items"
-        ]
-      },
-      "Ipv4Nat": {
-        "description": "Represents an IPv4 NAT reservation.",
-        "type": "object",
-        "properties": {
-          "external": {
-            "type": "string",
-            "format": "ipv4"
-          },
-          "high": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0
-          },
-          "low": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0
-          },
-          "target": {
-            "$ref": "#/components/schemas/NatTarget"
-          }
-        },
-        "required": [
-          "external",
-          "high",
-          "low",
-          "target"
-        ]
-      },
-      "Ipv4NatResultsPage": {
-        "description": "A single page of results",
-        "type": "object",
-        "properties": {
-          "items": {
-            "description": "list of items on this page of results",
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Ipv4Nat"
             }
           },
           "next_page": {
@@ -7164,56 +7213,6 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Ipv6Entry"
-            }
-          },
-          "next_page": {
-            "nullable": true,
-            "description": "token used to fetch the next page of results (if any)",
-            "type": "string"
-          }
-        },
-        "required": [
-          "items"
-        ]
-      },
-      "Ipv6Nat": {
-        "description": "Represents an IPv6 NAT reservation.",
-        "type": "object",
-        "properties": {
-          "external": {
-            "type": "string",
-            "format": "ipv6"
-          },
-          "high": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0
-          },
-          "low": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0
-          },
-          "target": {
-            "$ref": "#/components/schemas/NatTarget"
-          }
-        },
-        "required": [
-          "external",
-          "high",
-          "low",
-          "target"
-        ]
-      },
-      "Ipv6NatResultsPage": {
-        "description": "A single page of results",
-        "type": "object",
-        "properties": {
-          "items": {
-            "description": "list of items on this page of results",
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Ipv6Nat"
             }
           },
           "next_page": {
@@ -8490,7 +8489,7 @@
           },
           "sources": {
             "nullable": true,
-            "description": "Optional source list.\n\nA source list can be absent from ASM group requests. If omitted, empty, or containing `{\"type\": \"any\"}`, then the group permits every source (i.e., a wildcard).\n\nSSM groups require at least one exact source in the list and reject `{\"type\": \"any\"}` entries. Sources must match the group's address family.",
+            "description": "Optional source list.\n\nA source list can be absent from ASM group requests. If omitted, empty, or containing an `any` entry, then the group permits every source (i.e., a wildcard).\n\nSSM groups require at least one exact source in the list and reject `any` entries. Sources must match the group's address family.",
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/IpSrc"

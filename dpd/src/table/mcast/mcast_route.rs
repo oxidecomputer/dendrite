@@ -40,23 +40,6 @@ enum Ipv6Action {
     ForwardVLAN { vlan_id: u16 },
 }
 
-/// Update an IPv4 multicast route entry.
-///
-/// Updates the action when VLAN configuration changes. Since the match key
-/// is just the destination address, this can be done in place.
-pub(crate) fn update_ipv4_entry(
-    s: &Switch,
-    route: Ipv4Addr,
-    old_vlan_id: Option<u16>,
-    new_vlan_id: Option<u16>,
-) -> DpdResult<()> {
-    if old_vlan_id == new_vlan_id {
-        return Ok(());
-    }
-
-    set_ipv4_entry(s, route, new_vlan_id)
-}
-
 /// Insert a missing IPv4 multicast route or update its forwarding action.
 ///
 /// The action is selected based on the VLAN configuration:
@@ -108,23 +91,6 @@ pub(crate) fn ipv4_counter_fetch(
 /// Reset the IPv4 multicast routing table.
 pub(crate) fn reset_ipv4(s: &Switch) -> DpdResult<()> {
     s.table_clear(TableType::RouteIpv4Mcast)
-}
-
-/// Update an IPv6 multicast route entry.
-///
-/// Updates the action when VLAN configuration changes. Since the match key
-/// is just the destination address, this can be done in place.
-pub(crate) fn update_ipv6_entry(
-    s: &Switch,
-    route: Ipv6Addr,
-    old_vlan_id: Option<u16>,
-    new_vlan_id: Option<u16>,
-) -> DpdResult<()> {
-    if old_vlan_id == new_vlan_id {
-        return Ok(());
-    }
-
-    set_ipv6_entry(s, route, new_vlan_id)
 }
 
 /// Insert a missing IPv6 multicast route or update its forwarding action.

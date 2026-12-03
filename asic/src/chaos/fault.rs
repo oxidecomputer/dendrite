@@ -27,10 +27,6 @@ impl CallRange {
         Self { first: call, last: Some(call) }
     }
 
-    pub fn between(first: u64, last: u64) -> Self {
-        Self { first, last: Some(last) }
-    }
-
     pub fn starting_at(first: u64) -> Self {
         Self { first, last: None }
     }
@@ -40,7 +36,8 @@ impl CallRange {
     }
 }
 
-/// A fault injected on an operation, failing the calls within its [`CallRange`].
+/// A fault injected on an operation, failing the calls within its
+/// [`CallRange`].
 pub(super) struct Fault {
     /// Calls counted against this fault so far.
     calls: u64,

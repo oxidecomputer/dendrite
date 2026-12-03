@@ -37,10 +37,18 @@ impl TableOps<Handle> for Table {
         1024
     }
 
+    fn occupancy(&self, hdl: &Handle) -> AsicResult<u32> {
+        hdl.check_table_fault(self.type_, TableOp::Occupancy)?;
+        self.keys.lock().unwrap().len().try_into().map_err(|_| {
+            AsicError::Internal("table occupancy exceeds u32::MAX".into())
+        })
+    }
+
     fn clear(&self, hdl: &Handle) -> AsicResult<()> {
         table_unfurl!(hdl, self.type_, table_clear);
         let mut keys = self.keys.lock().unwrap();
         *keys = HashMap::new();
+        hdl.check_table_fault(self.type_, TableOp::ClearAfterRemove)?;
         Ok(())
     }
 
@@ -107,6 +115,7 @@ impl TableOps<Handle> for Table {
         hdl.check_table_fault(self.type_, TableOp::EntryDel)?;
         table_unfurl!(hdl, self.type_, table_entry_del);
         keys.remove(&x);
+        hdl.check_table_fault(self.type_, TableOp::EntryDelAfterRemove)?;
         Ok(())
     }
 

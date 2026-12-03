@@ -150,6 +150,12 @@ pub trait AsicMulticastOps {
     /// Destroy a multicast group.
     fn mc_group_destroy(&self, group_id: u16) -> AsicResult<()>;
 
+    /// Retry destroying a multicast group's detached nodes.
+    ///
+    /// Detached nodes are outside the group's replication tree. If a destroy
+    /// fails, the backend returns an error and keeps the handle for retry.
+    fn mc_destroy_detached(&self, group_id: u16) -> AsicResult<()>;
+
     /// Check if a multicast group exists.
     fn mc_group_exists(&self, group_id: u16) -> bool {
         self.mc_domains().contains(&group_id)
@@ -279,6 +285,9 @@ pub trait TableOps<H: AsicOps> {
         Self: Sized;
 
     fn size(&self) -> usize;
+
+    /// Number of entries in the same table view used by insert and delete.
+    fn occupancy(&self, hdl: &H) -> AsicResult<u32>;
     fn clear(&self, hdl: &H) -> AsicResult<()>;
     fn entry_add<M: MatchParse + Hash, A: ActionParse>(
         &self,

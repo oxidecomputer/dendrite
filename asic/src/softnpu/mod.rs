@@ -159,6 +159,10 @@ impl AsicMulticastOps for Handle {
         Err(AsicError::OperationUnsupported)
     }
 
+    fn mc_destroy_detached(&self, _group_id: u16) -> AsicResult<()> {
+        Ok(())
+    }
+
     fn mc_port_add(
         &self,
         _group_id: u16,

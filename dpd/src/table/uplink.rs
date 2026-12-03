@@ -56,16 +56,20 @@ fn set_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
     }
 }
 
-fn clear_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
+fn delete_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
     let match_key = IngressMatchKey { in_port: port };
 
-    match s.table_entry_del(TableType::UplinkIngress, &match_key) {
+    match s.try_table_entry_del(TableType::UplinkIngress, &match_key) {
         Ok(_) => {
-            info!(s.log, "cleared uplink on {}", port);
+            info!(s.log, "deleted uplink ingress entry on {port}");
             Ok(())
         }
+        Err(e @ DpdError::Switch(AsicError::Missing(_))) => Err(e),
         Err(e) => {
-            error!(s.log, "clear uplink on {} failed: {:?}", port, e);
+            error!(
+                s.log,
+                "delete uplink ingress entry on {port} failed: {e:?}"
+            );
             Err(e)
         }
     }
@@ -88,14 +92,14 @@ pub fn uplink_set(s: &Switch, port: u16) -> DpdResult<()> {
                 s.log,
                 "set guest_traffic_allowed on {} failed: {:?}", port, e
             );
-            Err(after_unwind(e, clear_ingress_uplink(s, port)))
+            Err(after_unwind(e, delete_ingress_uplink(s, port)))
         }
     }
 }
 
 /// Remove an entry from the uplink tables.
 pub fn uplink_clear(s: &Switch, port: u16) -> DpdResult<()> {
-    let ingress_cleared = match clear_ingress_uplink(s, port) {
+    let ingress_cleared = match delete_ingress_uplink(s, port) {
         Ok(()) => true,
         Err(DpdError::Switch(AsicError::Missing(_))) => false,
         Err(e) => return Err(e),

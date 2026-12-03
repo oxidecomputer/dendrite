@@ -21,9 +21,9 @@ pub use dpd_types_versions::latest::mcast::{
     MulticastGroupCreateExternalError, MulticastSourceError,
     MulticastSourceParseError, MulticastTag, MulticastTagParseError,
     NonEmptyExactSources, SourceEntry, SourceFilter, UNDERLAY_MULTICAST_SUBNET,
-    UnderlayMulticastError, UnderlayMulticastIpv6, UnderlayMulticastParseError,
-    is_ssm_address, validate_external_multicast_ip,
-    validate_external_multicast_ipv4, validate_external_multicast_ipv6,
+    UnderlayMulticastError, UnderlayMulticastIpv6, is_ssm_address,
+    validate_external_multicast_ip, validate_external_multicast_ipv4,
+    validate_external_multicast_ipv6,
 };
 pub use dpd_types_versions::latest::network::{Vni, VniError, VniParseError};
 use slog::Logger;
@@ -52,6 +52,14 @@ progenitor::generate_api!(
     hooks = Expected,
     derives = [ PartialEq ],
     patch = {
+        // The v15 schemas come from a direct derive on the generic
+        // `IpNat<T>`, named as `IpNatipv4`/`IpNatipv6`. Below enforces the
+        // Rust client's existing `Ipv4Nat`/`Ipv6Nat` names for callers, which
+        // are better names API-wise.
+        IpNatipv4 = {rename = "Ipv4Nat"},
+        IpNatipv4ResultsPage = {rename = "Ipv4NatResultsPage"},
+        IpNatipv6 = {rename = "Ipv6Nat"},
+        IpNatipv6ResultsPage = {rename = "Ipv6NatResultsPage"},
         PortId = {derives = [PartialOrd, Ord, PartialEq, Eq, Hash, Clone] },
         MulticastGroupMember = {derives = [Eq, Hash] },
     },
@@ -59,7 +67,7 @@ progenitor::generate_api!(
         "oxnet" = "0.1.0",
     },
     // Replace the generated newtypes for these validated types with the
-    // server's own set, ensuring clients apply the same checks when
+    // server's own set. Clients can then apply the same checks when
     // constructing or parsing them.
     replace = {
         ExternalMulticastIp = crate::ExternalMulticastIp,
