@@ -13,7 +13,6 @@ use crate::port_map::SidecarRevision;
 use crate::types::DpdError;
 use crate::types::DpdResult;
 
-#[cfg(target_os = "illumos")]
 use common::illumos::smf;
 
 use common::SmfError;
@@ -39,68 +38,68 @@ pub struct Config {
 
     /// If set, where the log should be written.
     /// If not set, the log goes to stdout.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub log_file: Option<PathBuf>,
 
     /// Output log info in unstructured text or json
-    #[clap(long, default_value = "json")]
+    #[clap(long, default_value = "json", global = true)]
     pub log_format: LogFormat,
 
     /// Where to find the config info for the ports that should
     /// be created automatically at startup.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub port_config: Option<PathBuf>,
 
-    /// Test/debug option to set the base MAC address used for all ports
-    /// on the switch. Normal operation retrieves this info from the SP FRUID.
+    /// Sets the base MAC address used for all ports on the switch.
+    /// Normal operation retrieves this info from the SP FRUID instead.
     //
     // See [`Switch::fetch_base_mac_from_sp`] for more info.
-    #[clap(long, required = true)]
+    #[clap(long, default_value = "a8:40:25:00:00:02", global = true)]
     pub mac_base: Option<MacAddr>,
 
     /// IP interface over which to communicate with the Hubris transceivers task
     /// for controlling QSFP modules.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub xcvr_iface: Option<String>,
 
     /// IP addresses and ports on which to expose the API server.
-    #[clap(long = "listen")]
+    #[clap(long, alias = "listen", global = true)]
     pub listen_addresses: Vec<SocketAddr>,
 
     /// List of internal DNS servers to query.
-    #[clap(long = "dns")]
+    #[clap(long, alias = "dns", global = true)]
     pub dns_servers: Vec<SocketAddr>,
 
     /// Enable RPW services.
-    #[clap(long, alias = "rpw")]
+    #[clap(long, alias = "rpw", global = true)]
     pub enable_rpw: bool,
 
     /// IP address and port of nexus server.
-    #[clap(long, alias = "nexus")]
+    #[clap(long, alias = "nexus", global = true)]
     pub nexus_address: Option<SocketAddr>,
 
     /// IP address and port of MGS server.
-    #[clap(long, alias = "mgs")]
+    #[clap(long, alias = "mgs", global = true)]
     pub mgs_address: Option<SocketAddr>,
 
     /// UUID of the rack in which the scrimlet/sidecar is installed.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub rack_id: Option<Uuid>,
 
     /// UUID of the scrimlet controlling this sidecar.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub sled_id: Option<Uuid>,
 
     /// Model number of the sled managing this sidecar.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub sled_model: Option<String>,
 
     /// Revision number of the sled managing this sidecar.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub sled_revision: Option<u32>,
 
     /// Serial number of the sled managing this sidecar.
-    #[clap(long)]
+    #[clap(long, global = true)]
     pub sled_serial: Option<String>,
 }
 

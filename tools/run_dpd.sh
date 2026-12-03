@@ -13,7 +13,7 @@ MODEL=127.0.0.1
 PORT_CONFIG="--port-config dpd/misc/model_config.toml"
 LISTEN_ADDRESS="--listen-addresses [::1]:12224"
 BOARD_REV="b"
-MAC_BASE="--mac-base a8:40:25:00:00:02"
+MAC_BASE=""
 GDB=""
 BIN_SUBDIR=target/debug
 
@@ -110,5 +110,4 @@ $SUDO env					\
     SIDECAR_BOARD_MAP=sidecar_$BOARD_REV	\
     LD_LIBRARY_PATH=$SDE/lib:$P4_DIR/lib	\
     ${GDB} ${BIN_DIR}/${BIN_NAME} run $PORT_CONFIG	\
-    ${LISTEN_ADDRESS} ${LOG_FMT} ${XCVR_CONFIG} \
-    ${MAC_BASE}
+    ${MAC_BASE} ${LISTEN_ADDRESS} ${LOG_FMT} ${XCVR_CONFIG}

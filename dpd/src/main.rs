@@ -735,7 +735,10 @@ fn main() -> anyhow::Result<()> {
 async fn run_dpd(config: config::Config) -> anyhow::Result<()> {
     let log = common::logging::init(
         "dpd",
-        config.log_file.as_ref().map(|path| path.to_string_lossy()),
+        &config
+            .log_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string()),
         config.log_format,
     )?;
     info!(

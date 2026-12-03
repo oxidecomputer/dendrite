@@ -92,7 +92,8 @@ pub(crate) fn run_dpd(
 
     let child = Command::new(dpd_path)
         .env("RUST_BACKTRACE", "1")
-        .arg("run")
+        .arg("run-cli")
+        .arg("stub")
         .arg("--listen-addresses")
         .arg(format!("127.0.0.1:{port}"))
         .arg("--chaos-config")
