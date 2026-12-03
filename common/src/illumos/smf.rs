@@ -70,7 +70,7 @@ pub fn get_property(
 
 /// Convenience wrapper for [`get_property`] that returns
 /// [`SmfError::InvalidProperty`] if the value at this property
-/// is present and cannot parse into `T`.
+/// is present but cannot parse into `T`.
 pub fn get_property_as<T>(
     config: &PropertyGroup,
     name: &str,

@@ -49,17 +49,6 @@ pub struct AsicConfig {
     pub rear_ports: u8,
 }
 
-impl Default for AsicConfig {
-    fn default() -> Self {
-        Self {
-            softnpu_management: mgmt::SoftnpuManagement::UART,
-            uds_path: None,
-            front_ports: 1,
-            rear_ports: 1,
-        }
-    }
-}
-
 pub struct Port {
     pub enabled: bool,
     pub tx_eq: i32,

@@ -69,10 +69,10 @@
          the Hubris transceiver task. -->
     <propval name='transceiver_interface' type='astring' value='sidecar0' />
 
-    <!-- SOFTNPU only: base MAC otherwise comes from SP FRUID. -->
+    <!-- SOFTNPU only: when omitted, base MAC comes from SP FRUID. -->
     <propval name='mac_base' type='astring' value='unknown' />
 
-    <!-- SOFTNPU only: use "uart" or "uds" for managing softnpu. -->
+    <!-- SOFTNPU only: declares "uart" or "uds" for managing softnpu. -->
     <propval name='mgmt' type='astring' value='unknown' />
 
     <!-- SOFTNPU only: if mgmt is "uds", use this file path. -->

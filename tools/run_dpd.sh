@@ -109,5 +109,6 @@ $SUDO env					\
     $TOFINO_HOST				\
     SIDECAR_BOARD_MAP=sidecar_$BOARD_REV	\
     LD_LIBRARY_PATH=$SDE/lib:$P4_DIR/lib	\
-    ${GDB} ${BIN_DIR}/${BIN_NAME} run $PORT_CONFIG	\
-    ${MAC_BASE} ${LISTEN_ADDRESS} ${LOG_FMT} ${XCVR_CONFIG}
+    ${GDB} ${BIN_DIR}/${BIN_NAME} run-cli tofino \
+    $PORT_CONFIG ${MAC_BASE} ${LISTEN_ADDRESS} \
+    ${LOG_FMT} ${XCVR_CONFIG}
