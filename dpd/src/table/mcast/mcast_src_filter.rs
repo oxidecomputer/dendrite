@@ -106,7 +106,7 @@ pub(crate) fn retain_ipv4_sources(
     dst_addr: Ipv4Addr,
     sources: &BTreeSet<Ipv4Net>,
 ) -> DpdResult<()> {
-    super::del_entries_where::<Ipv4MatchKey, Ipv4Action>(
+    clear_entries_where::<Ipv4MatchKey, Ipv4Action>(
         s,
         TableType::McastIpv4SrcFilter,
         |key| key.dst_addr == dst_addr && !sources.contains(&key.src_addr),
@@ -115,11 +115,11 @@ pub(crate) fn retain_ipv4_sources(
 
 /// Delete every IPv4 multicast source filter entry for `dst_addr`, no matter
 /// its source.
-pub(crate) fn del_ipv4_entries(
+pub(crate) fn clear_ipv4_group_entries(
     s: &Switch,
     dst_addr: Ipv4Addr,
 ) -> DpdResult<()> {
-    super::del_entries_where::<Ipv4MatchKey, Ipv4Action>(
+    clear_entries_where::<Ipv4MatchKey, Ipv4Action>(
         s,
         TableType::McastIpv4SrcFilter,
         |key| key.dst_addr == dst_addr,
@@ -186,7 +186,7 @@ pub(crate) fn retain_ipv6_sources(
     dst_addr: Ipv6Addr,
     sources: &BTreeSet<Ipv6Net>,
 ) -> DpdResult<()> {
-    super::del_entries_where::<Ipv6MatchKey, Ipv6Action>(
+    clear_entries_where::<Ipv6MatchKey, Ipv6Action>(
         s,
         TableType::McastIpv6SrcFilter,
         |key| key.dst_addr == dst_addr && !sources.contains(&key.src_addr),
@@ -195,11 +195,11 @@ pub(crate) fn retain_ipv6_sources(
 
 /// Delete every IPv6 multicast source filter entry for `dst_addr`, no matter
 /// its source.
-pub(crate) fn del_ipv6_entries(
+pub(crate) fn clear_ipv6_group_entries(
     s: &Switch,
     dst_addr: Ipv6Addr,
 ) -> DpdResult<()> {
-    super::del_entries_where::<Ipv6MatchKey, Ipv6Action>(
+    clear_entries_where::<Ipv6MatchKey, Ipv6Action>(
         s,
         TableType::McastIpv6SrcFilter,
         |key| key.dst_addr == dst_addr,

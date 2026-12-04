@@ -22,16 +22,6 @@ impl McGroupData {
         self.groups.keys().copied().collect()
     }
 
-    /// Get the number of ports in a multicast domain.
-    pub fn domain_port_count(&self, group_id: u16) -> AsicResult<usize> {
-        match self.groups.get(&group_id) {
-            Some(g) => Ok(g.len()),
-            None => Err(AsicError::Missing(format!(
-                "no such multicast group: {group_id}"
-            ))),
-        }
-    }
-
     pub fn domain_port_list(&self, group_id: u16) -> AsicResult<Vec<u16>> {
         let group =
             self.groups.get(&group_id).ok_or_else(|| no_group(group_id))?;

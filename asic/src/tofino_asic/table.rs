@@ -727,6 +727,33 @@ impl aal::TableOps<Handle> for Table {
         self.info.size
     }
 
+    /// Read the table's entry count from the SDE's software state, the same
+    /// view the SDE checks when an add needs additional space.
+    ///
+    /// The bindings omit `BFRT_GENERIC_FLAGS`, which retains only the
+    /// deprecated read-flag form of `bf_rt_table_usage_get`. Its wrapper maps
+    /// `ENTRY_READ_FROM_SW` to `GET_FROM_SW` (see the [C frontend] and the
+    /// [flag conversion]).
+    ///
+    /// [C frontend]: https://github.com/p4lang/open-p4studio/blob/dd5906624cd588ab6a9b22149891fb317403461c/pkgsrc/bf-drivers/src/bf_rt/c_frontend/bf_rt_table_c.cpp#L582-L601
+    /// [flag conversion]: https://github.com/p4lang/open-p4studio/blob/dd5906624cd588ab6a9b22149891fb317403461c/pkgsrc/bf-drivers/src/bf_rt/bf_rt_common/bf_rt_table_impl.cpp#L457-L466
+    fn occupancy(&self, hdl: &Handle) -> AsicResult<u32> {
+        let bf = hdl.bf_get();
+        let mut count = 0;
+        unsafe {
+            bf_rt_table_usage_get(
+                self.rt_hdl,
+                bf.rt_sess,
+                &TGT,
+                &mut count,
+                bf_rt_entry_read_flag__ENTRY_READ_FROM_SW,
+            )
+        }
+        .check_error("reading table occupancy")
+        .log_error(hdl)?;
+        Ok(count)
+    }
+
     fn entry_add<M: MatchParse, A: ActionParse>(
         &self,
         hdl: &Handle,

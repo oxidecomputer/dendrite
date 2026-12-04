@@ -27,10 +27,6 @@ impl CallRange {
         Self { first: call, last: Some(call) }
     }
 
-    pub fn between(first: u64, last: u64) -> Self {
-        Self { first, last: Some(last) }
-    }
-
     pub fn starting_at(first: u64) -> Self {
         Self { first, last: None }
     }
@@ -40,7 +36,8 @@ impl CallRange {
     }
 }
 
-/// A fault injected on an operation, failing the calls within its [`CallRange`].
+/// A fault injected on an operation, failing the calls within its
+/// [`CallRange`].
 pub(super) struct Fault {
     /// Calls counted against this fault so far.
     calls: u64,
@@ -58,6 +55,10 @@ impl Fault {
 
 impl Handle {
     pub(super) fn check_mc_fault(&self, op: McOp) -> AsicResult<()> {
+        if self.config.mc_config.unsupported.contains(&op) {
+            return Err(AsicError::OperationUnsupported);
+        }
+
         let failed_call = {
             let mut faults = self.mc_faults.lock().unwrap();
             faults.get_mut(&op).and_then(|fault| {
@@ -114,6 +115,15 @@ impl Handle {
     }
 
     pub fn inject_table_faults(
+        &self,
+        table: TableType,
+        op: TableOp,
+        range: CallRange,
+    ) {
+        self.inject_table_faults_with(table, op, range, AsicError::Synthetic);
+    }
+
+    pub fn inject_table_faults_with(
         &self,
         table: TableType,
         op: TableOp,

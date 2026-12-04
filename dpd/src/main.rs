@@ -348,7 +348,7 @@ impl Switch {
         data: &A,
     ) -> DpdResult<()> {
         self.try_table_entry_add(table_type, key, data)
-            .inspect_err(|e| self.log_entry_conflict("add", table_type, e))
+            .inspect_err(|e| self.log_entry_conflict("add", table_type, key, e))
     }
 
     fn try_table_entry_add<M: MatchParse + Hash, A: ActionParse>(
@@ -374,8 +374,9 @@ impl Switch {
         key: &M,
         data: &A,
     ) -> DpdResult<()> {
-        self.try_table_entry_update(table_type, key, data)
-            .inspect_err(|e| self.log_entry_conflict("update", table_type, e))
+        self.try_table_entry_update(table_type, key, data).inspect_err(|e| {
+            self.log_entry_conflict("update", table_type, key, e)
+        })
     }
 
     fn try_table_entry_update<M: MatchParse + Hash, A: ActionParse>(
@@ -394,10 +395,18 @@ impl Switch {
         })
     }
 
-    fn log_entry_conflict(
+    /// Log an `Exists` or `Missing` error report from
+    /// [`Self::table_entry_add`], [`Self::table_entry_update`], or
+    /// [`Self::table_entry_del`].
+    ///
+    /// Callers reach these functions only after soft state has validated the
+    /// change, which means that conflict here demonstrates disagreement between
+    /// dpd's soft state and the ASIC tables themselves.
+    fn log_entry_conflict<M: MatchParse>(
         &self,
         op: &str,
         table_type: TableType,
+        key: &M,
         e: &DpdError,
     ) {
         if let DpdError::Switch(AsicError::Exists(_) | AsicError::Missing(_)) =
@@ -407,17 +416,19 @@ impl Switch {
                 self.log,
                 "failed to {op} table entry";
                 "table" => %table_type,
+                "key" => ?MatchParse::key_values(key),
                 "error" => ?e,
             );
         }
     }
 
-    /// Executes [`Self::table_entry_add`].
+    /// Insert an entry or update an existing one.
     ///
-    /// If an add fails due to conflict, this tries
-    /// [`Self::table_entry_update`] instead.
+    /// If a full table or an unavailable count blocks the insert, dpd
+    /// falls back to an in-place update. Updating an entry keeps the
+    /// count unchanged.
     ///
-    /// Returns an error if the first failure is fatal or both calls fail.
+    /// Returns the original insert error if the fallback finds no entry.
     pub fn table_entry_set<M: MatchParse + Hash, A: ActionParse>(
         &self,
         table_type: TableType,
@@ -428,12 +439,13 @@ impl Switch {
             Err(DpdError::Switch(aal::AsicError::Exists(_))) => {
                 self.try_table_entry_update(table_type, key, data)
             }
-            Err(full @ DpdError::TableFull(_)) => {
-                // If the table is full and this key does not exist,
-                // a "does not exist" error is just distracting.
-                self.try_table_entry_update(table_type, key, data)
-                    .map_err(|_| full)
-            }
+            Err(
+                full @ (DpdError::TableFull(_)
+                | DpdError::TableCountUnavailable { .. }),
+            ) => match self.try_table_entry_update(table_type, key, data) {
+                Err(DpdError::Switch(aal::AsicError::Missing(_))) => Err(full),
+                res => res,
+            },
             other => other,
         }
     }
@@ -444,8 +456,9 @@ impl Switch {
         table_type: TableType,
         key: &M,
     ) -> DpdResult<()> {
-        self.try_table_entry_del(table_type, key)
-            .inspect_err(|e| self.log_entry_conflict("delete", table_type, e))
+        self.try_table_entry_del(table_type, key).inspect_err(|e| {
+            self.log_entry_conflict("delete", table_type, key, e)
+        })
     }
 
     fn try_table_entry_del<M: MatchParse + Hash>(

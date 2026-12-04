@@ -86,11 +86,14 @@ impl Table {
     ///
     /// dpd sends `(mcast_grp_a, mcast_grp_b, rid, level1_excl_id,
     /// level2_excl_id)`, while sidecar-lite expects
-    /// `(external, underlay, rid)`, from `McGroupData` membership.
+    /// `(external, underlay, rid)`, with the external and underlay bitmaps read
+    /// from `McGroupData` membership for the `mcast_grp_a` and `mcast_grp_b`
+    /// fields. The exclusion IDs are dropped, as sidecar-lite replicates by
+    /// bitmap and contains no pruning that needs them.
     ///
-    /// SoftNPU's bitmap is a write-time snapshot (the Sidecar's replication
-    /// engine tracks membership live). dpd rewrites the entry after membership
-    /// changes to refresh it.
+    /// SoftNPU's bitmap is a write-time snapshot, holding group membership as
+    /// of this write (the Sidecar's replication engine tracks membership live).
+    /// dpd rewrites the entry after membership changes to refresh it.
     fn mcast_replication_add(
         &self,
         hdl: &Handle,
@@ -99,16 +102,18 @@ impl Table {
         action_data: &aal::ActionData,
     ) -> AsicResult<()> {
         let action = &action_data.action;
-        let external_grp = arg_u16(hdl, action_data, action, "mcast_grp_a")?;
-        let underlay_grp = arg_u16(hdl, action_data, action, "mcast_grp_b")?;
-        let rid = arg_u16(hdl, action_data, action, "rid")?;
+        let external_grp = arg_u16(action_data, action, "mcast_grp_a")?;
+        let underlay_grp = arg_u16(action_data, action, "mcast_grp_b")?;
+        let rid = arg_u16(action_data, action, "rid")?;
 
         let (external_bitmap, underlay_bitmap) = {
             let mc_data = hdl.mc_data.lock().unwrap();
-            (
-                mc_data.port_bitmap(external_grp),
-                mc_data.port_bitmap(underlay_grp),
-            )
+            let bitmap = |group_id| {
+                mc_data
+                    .port_bitmap(group_id)
+                    .map_err(|e| AsicError::Internal(format!("{action}: {e}")))
+            };
+            (bitmap(external_grp)?, bitmap(underlay_grp)?)
         };
 
         let parameter_data = [
@@ -156,7 +161,9 @@ fn add_entry(
     crate::softnpu::mgmt::write(add, &hdl.mgmt_config)
 }
 
-// All tables are defined to be 4096 entries deep.
+// dpd uses 4096 as the assumed capacity of each SoftNPU table.
+//
+// Note: the sidecar-lite P4 program declares no table size limits.
 const TABLE_SIZE: usize = 4096;
 
 impl TableOps<Handle> for Table {
@@ -192,11 +199,14 @@ impl TableOps<Handle> for Table {
         };
 
         let tbl = Table { type_, implemented, size: TABLE_SIZE };
-        // The SoftNPU pipeline outlives the dpd process. Clear each table
-        // before the control plane reapplies its configuration, with exceptions
-        // made for the resolver (ARP/NDP) tables, which must be bypassed
-        // because omicron's `cargo xtask virtual-hardware` seeds the upstream
-        // gateway's entry with `scadm` before dpd starts.
+        // The SoftNPU pipeline outlives the dpd process. Clear tables before
+        // the control plane reapplies its configuration.
+        //
+        // We do not clear the ARP/NDP resolver tables to preserve static
+        // `scadm` entries. Omicron's `cargo xtask virtual-hardware`
+        // seeds the upstream gateway's ARP entry before dpd starts. These
+        // tables don't record which writer (`scadm` or dpd) added an entry.
+        // Resolver entries from previous dpd runs may stick around as well.
         if !matches!(type_, TableType::ArpIpv4 | TableType::NeighborIpv6) {
             tbl.clear(hdl)?;
         }
@@ -205,6 +215,10 @@ impl TableOps<Handle> for Table {
 
     fn size(&self) -> usize {
         self.size
+    }
+
+    fn occupancy(&self, _hdl: &Handle) -> AsicResult<u32> {
+        Err(AsicError::OperationUnsupported)
     }
 
     fn clear(&self, hdl: &Handle) -> AsicResult<()> {
@@ -522,60 +536,22 @@ impl TableOps<Handle> for Table {
                 }
                 ("forward_vlan", params)
             }
-            (TableType::ArpIpv4, "rewrite") => {
-                let mut params = Vec::new();
-                for arg in action_data.args {
-                    match arg.value {
-                        ValueTypes::U64(v) => {
-                            let mac = v.to_le_bytes();
-                            params.extend_from_slice(&mac[0..6]);
-                        }
-                        ValueTypes::Ptr(v) => {
-                            params.extend_from_slice(v.as_slice());
-                        }
-                    }
-                }
-                ("rewrite_dst", params)
-            }
-            (TableType::NeighborIpv6, "rewrite") => {
-                let mut params = Vec::new();
-                for arg in action_data.args {
-                    match arg.value {
-                        ValueTypes::U64(v) => {
-                            let mac = v.to_le_bytes();
-                            params.extend_from_slice(&mac[0..6]);
-                        }
-                        ValueTypes::Ptr(v) => {
-                            params.extend_from_slice(v.as_slice());
-                        }
-                    }
-                }
-                ("rewrite_dst", params)
+            (TableType::ArpIpv4, "rewrite")
+            | (TableType::NeighborIpv6, "rewrite") => {
+                ("rewrite_dst", mac_param(&action_data, &name, "dst_mac")?)
             }
             (TableType::PortMacAddress, "rewrite") => {
-                let mut params = Vec::new();
-                for arg in action_data.args {
-                    match arg.value {
-                        ValueTypes::U64(v) => {
-                            let mac = v.to_le_bytes();
-                            params.extend_from_slice(&mac[0..6]);
-                        }
-                        ValueTypes::Ptr(v) => {
-                            params.extend_from_slice(v.as_slice());
-                        }
-                    }
-                }
-                ("rewrite", params)
+                ("rewrite", mac_param(&action_data, &name, "mac")?)
             }
             (TableType::NatIngressIpv4, "forward_ipv4_to")
             | (TableType::NatIngressIpv6, "forward_ipv6_to")
             | (TableType::AttachedSubnetIpv4, "forward_to_v4")
             | (TableType::AttachedSubnetIpv6, "forward_to_v6") => {
-                forward_to_sled_params(hdl, &name, action_data)?
+                forward_to_sled_params(&name, action_data)?
             }
             (TableType::NatIngressIpv4Mcast, "mcast_forward_ipv4_to")
             | (TableType::NatIngressIpv6Mcast, "mcast_forward_ipv6_to") => {
-                forward_to_sled_params(hdl, &name, action_data)?
+                forward_to_sled_params(&name, action_data)?
             }
             // Multicast source filters: no action parameters.
             (TableType::McastIpv4SrcFilter, "allow_source_mcastv4")
@@ -584,43 +560,42 @@ impl TableOps<Handle> for Table {
             }
             // Multicast egress decap: see `pack_decap_bitmap`.
             (TableType::McastEgressDecapPorts, "set_decap_ports") => {
-                ("set_decap_ports", pack_decap_bitmap(&action_data))
+                ("set_decap_ports", pack_decap_bitmap(&action_data, &name)?)
             }
             (TableType::McastEgressDecapPorts, "set_decap_ports_and_vlan") => {
-                let mut params = pack_decap_bitmap(&action_data);
-                let vlan_id = arg_u16(hdl, &action_data, &name, "vlan_id")?;
+                let mut params = pack_decap_bitmap(&action_data, &name)?;
+                let vlan_id = arg_u16(&action_data, &name, "vlan_id")?;
                 params.extend_from_slice(&vlan_id.to_le_bytes());
                 ("set_decap_ports_and_vlan", params)
             }
             // Multicast egress MAC rewrite.
             (TableType::PortMacAddressMcast, "rewrite") => {
-                let mut params = Vec::new();
-                for arg in action_data.args {
-                    match arg.value {
-                        ValueTypes::U64(v) => {
-                            let mac = v.to_le_bytes();
-                            params.extend_from_slice(&mac[0..6]);
-                        }
-                        ValueTypes::Ptr(v) => {
-                            params.extend_from_slice(v.as_slice());
-                        }
-                    }
-                }
-                ("rewrite_src_mac", params)
+                ("rewrite_src_mac", mac_param(&action_data, &name, "mac")?)
             }
             (TableType::McastEgressPortMapping, "set_port_number") => {
                 ("set_port_number", vec![port_number_param(&action_data)?])
             }
-            // sidecar-lite's resolvers support drop (by default).
+            // The sidecar-lite resolver tables use `drop` as their default
+            // action.
             (TableType::ArpIpv4, "drop")
             | (TableType::NeighborIpv6, "drop") => ("drop", Vec::new()),
-            // The local_v4/local_v6 tables have no drop action and dpd programs
-            // dropv4/dropv6 during port IP setup.
+            // dpd adds dropv4/dropv6 for traffic to a switch address on the
+            // wrong ingress port. Sidecar-lite's local_v4/local_v6 match
+            // only the destination IP, so a claimed address is local on
+            // every ingress port.
             (TableType::PortAddrIpv4, "dropv4")
-            | (TableType::PortAddrIpv6, "dropv6") => return Ok(()),
+            | (TableType::PortAddrIpv6, "dropv6") => {
+                slog::debug!(
+                    hdl.log,
+                    "skipping unsupported port address drop";
+                    "table" => %name,
+                    "action" => %action_data.action,
+                );
+                return Ok(());
+            }
             (_, x) => {
                 error!(hdl.log, "action not handled: {name} {x}");
-                return Err(AsicError::InvalidArg(format!(
+                return Err(AsicError::Internal(format!(
                     "{name}: action {x} not handled by the softnpu backend"
                 )));
             }
@@ -694,31 +669,29 @@ impl TableOps<Handle> for Table {
     }
 }
 
-/// Extract the `forward_to_sled` action parameters shared by unicast and
-/// multicast NAT/attached-subnet actions.
+/// Extract the `forward_to_sled` action parameters shared by the unicast NAT,
+/// multicast NAT, and attached-subnet actions.
 ///
 /// Returns the sidecar-lite action name and serialized parameter bytes.
 fn forward_to_sled_params(
-    hdl: &Handle,
     name: &str,
     action_data: aal::ActionData,
 ) -> AsicResult<(&'static str, Vec<u8>)> {
     for arg in &action_data.args {
         if !matches!(arg.name.as_str(), "target" | "vni" | "inner_mac") {
-            error!(hdl.log, "unknown argument: {} in {name}", arg.name);
-            return Err(AsicError::InvalidArg(format!(
+            return Err(AsicError::Internal(format!(
                 "{name}: unknown argument {}",
                 arg.name
             )));
         }
     }
 
-    let target = arg_ptr(hdl, &action_data, name, "target")?;
-    let vni = arg_u64(hdl, &action_data, name, "vni")?;
-    let mac = arg_u64(hdl, &action_data, name, "inner_mac")?;
+    let target = arg_ptr(&action_data, name, "target")?;
+    let vni = arg_u64(&action_data, name, "vni")?;
+    let mac = arg_u64(&action_data, name, "inner_mac")?;
 
     let Some(start) = target.len().checked_sub(16) else {
-        return Err(AsicError::InvalidArg(format!(
+        return Err(AsicError::Internal(format!(
             "{name}: target is {} bytes, expected at least 16",
             target.len()
         )));
@@ -744,55 +717,71 @@ fn find_arg<'a>(
         .find(|arg| arg.name == arg_name)
         .map(|arg| &arg.value)
         .ok_or_else(|| {
-            AsicError::InvalidArg(format!(
+            AsicError::Internal(format!(
                 "{action}: missing argument {arg_name}"
             ))
         })
 }
 
 fn arg_u64(
-    hdl: &Handle,
     action_data: &aal::ActionData,
     action: &str,
     arg_name: &str,
 ) -> AsicResult<u64> {
     match find_arg(action_data, action, arg_name)? {
         ValueTypes::U64(v) => Ok(*v),
-        ValueTypes::Ptr(_) => {
-            error!(hdl.log, "expected ValueType::U64, received ValueType::Ptr");
-            Err(AsicError::InvalidArg(format!(
-                "{action}: {arg_name} expects ValueType::U64"
-            )))
-        }
+        ValueTypes::Ptr(_) => Err(AsicError::Internal(format!(
+            "{action}: {arg_name} expects ValueType::U64"
+        ))),
     }
 }
 
 fn arg_u16(
-    hdl: &Handle,
     action_data: &aal::ActionData,
     action: &str,
     arg_name: &str,
 ) -> AsicResult<u16> {
-    let v = arg_u64(hdl, action_data, action, arg_name)?;
+    let v = arg_u64(action_data, action, arg_name)?;
     u16::try_from(v).map_err(|_| {
-        AsicError::InvalidArg(format!("{action}: {arg_name} {v} exceeds u16"))
+        AsicError::Internal(format!("{action}: {arg_name} {v} exceeds u16"))
     })
 }
 
+/// Serialize the MAC address argument `arg_name` as the 6-byte action
+/// parameter sidecar-lite expects.
+///
+/// Only `arg_name` is serialized, while other action arguments are excluded
+/// from the parameter bytes.
+///
+/// # Errors
+///
+/// Returns `Internal` if `arg_name` is missing or its `Ptr` value's
+/// length is anything other than 6 bytes.
+fn mac_param(
+    action_data: &aal::ActionData,
+    action: &str,
+    arg_name: &str,
+) -> AsicResult<Vec<u8>> {
+    match find_arg(action_data, action, arg_name)? {
+        ValueTypes::U64(v) => Ok(v.to_le_bytes()[0..6].to_vec()),
+        ValueTypes::Ptr(v) if v.len() == 6 => Ok(v.clone()),
+        ValueTypes::Ptr(v) => Err(AsicError::Internal(format!(
+            "{action}: {arg_name} is {} bytes, expected 6",
+            v.len()
+        ))),
+    }
+}
+
 fn arg_ptr<'a>(
-    hdl: &Handle,
     action_data: &'a aal::ActionData,
     action: &str,
     arg_name: &str,
 ) -> AsicResult<&'a [u8]> {
     match find_arg(action_data, action, arg_name)? {
         ValueTypes::Ptr(v) => Ok(v.as_slice()),
-        ValueTypes::U64(_) => {
-            error!(hdl.log, "expected ValueType::Ptr, received ValueType::U64");
-            Err(AsicError::InvalidArg(format!(
-                "{action}: {arg_name} expects ValueType::Ptr"
-            )))
-        }
+        ValueTypes::U64(_) => Err(AsicError::Internal(format!(
+            "{action}: {arg_name} expects ValueType::Ptr"
+        ))),
     }
 }
 
@@ -800,24 +789,41 @@ fn arg_ptr<'a>(
 /// bitmap into the 16 bytes of sidecar-lite's `bit<128>` `decap_bitmap`
 /// field (in little-endian).
 ///
-/// NOTE: The high chunks are always zero on this backend and ports >= 128
-/// are rejected when adding members. Emitting exactly 16 bytes keeps
-/// any following action parameter (the tagged variant's vlan_id) at
-/// the offset sidecar-lite reads it from.
-fn pack_decap_bitmap(args: &aal::ActionData) -> Vec<u8> {
-    let mut chunks = [0u32; 4];
-    for arg in &args.args {
-        if let ValueTypes::U64(v) = &arg.value {
-            match arg.name.as_str() {
-                "ports_0" => chunks[0] = *v as u32,
-                "ports_1" => chunks[1] = *v as u32,
-                "ports_2" => chunks[2] = *v as u32,
-                "ports_3" => chunks[3] = *v as u32,
-                _ => {}
-            }
+/// NOTE: Emitting exactly 16 bytes places the following action parameter
+/// (the `vlan_id`, when the decap action sets a VLAN) right at the offset
+/// sidecar-lite reads it from.
+///
+/// # Errors
+///
+/// Returns `Internal` if a `ports_N` argument is missing, isn't a `U64`, or
+/// exceeds `u32`, and returns `AsicUnsupported` if any of `ports_4` through
+/// `ports_7` is nonzero (ports >= 128).
+fn pack_decap_bitmap(
+    action_data: &aal::ActionData,
+    action: &str,
+) -> AsicResult<Vec<u8>> {
+    let mut params = Vec::with_capacity(16);
+    for idx in 0..8 {
+        let arg_name = format!("ports_{idx}");
+        let v = arg_u64(action_data, action, &arg_name)?;
+        let chunk = u32::try_from(v).map_err(|_| {
+            AsicError::Internal(format!(
+                "{action}: {arg_name} {v:#x} exceeds u32"
+            ))
+        })?;
+        // sidecar-lite's `decap_bitmap` holds ports 0-127. A member in a high
+        // chunk would be dropped from decap without signaling so; we reject it
+        // here explicitly instead of narrowing the bitmap permissively.
+        if idx < 4 {
+            params.extend_from_slice(&chunk.to_le_bytes());
+        } else if chunk != 0 {
+            return Err(AsicError::AsicUnsupported(format!(
+                "{action}: {arg_name} {chunk:#x} sets ports >= 128, which \
+                 the softnpu backend does not support"
+            )));
         }
     }
-    chunks.iter().flat_map(|c| c.to_le_bytes()).collect()
+    Ok(params)
 }
 
 fn port_number_param(args: &aal::ActionData) -> AsicResult<u8> {
@@ -826,7 +832,7 @@ fn port_number_param(args: &aal::ActionData) -> AsicResult<u8> {
         .find(|arg| arg.name == "port_number")
         .and_then(|arg| u8::try_from(&arg.value).ok())
         .ok_or_else(|| {
-            AsicError::InvalidArg(format!(
+            AsicError::Internal(format!(
                 "{}: missing or invalid port_number",
                 args.action
             ))
@@ -913,7 +919,8 @@ fn keyset_data(match_data: Vec<MatchEntryField>, table: TableType) -> Vec<u8> {
                         buf.reverse();
                         keyset_data.extend_from_slice(&buf);
                     }
-                    // Multicast egress tables: port => bit<16>
+                    // Multicast egress tables: rid (decap ports) or port =>
+                    // bit<16>
                     TableType::McastEgressDecapPorts
                     | TableType::McastEgressPortMapping
                     | TableType::PortMacAddressMcast => {
@@ -1027,7 +1034,142 @@ mod tests {
         };
         assert!(matches!(
             port_number_param(&missing),
-            Err(AsicError::InvalidArg(_))
+            Err(AsicError::Internal(_))
+        ));
+    }
+
+    fn action(name: &str, args: Vec<(&str, ValueTypes)>) -> aal::ActionData {
+        aal::ActionData {
+            action: name.to_string(),
+            args: args
+                .into_iter()
+                .map(|(name, value)| aal::ActionArg {
+                    name: name.to_string(),
+                    value,
+                })
+                .collect(),
+        }
+    }
+
+    fn decap_action(chunks: [u64; 8]) -> aal::ActionData {
+        let names = [
+            "ports_0", "ports_1", "ports_2", "ports_3", "ports_4", "ports_5",
+            "ports_6", "ports_7",
+        ];
+        action(
+            "set_decap_ports",
+            names
+                .into_iter()
+                .zip(chunks)
+                .map(|(name, chunk)| (name, ValueTypes::U64(chunk)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn decap_bitmap_serializes_for_sidecar_lite() {
+        let params = pack_decap_bitmap(
+            &decap_action([1, 0, 0, 0x8000_0000, 0, 0, 0, 0]),
+            "set_decap_ports",
+        )
+        .unwrap();
+        let mut expected = vec![0u8; 16];
+        expected[0] = 0x01;
+        expected[15] = 0x80;
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn decap_bitmap_rejects_unrepresentable_input() {
+        assert!(matches!(
+            pack_decap_bitmap(
+                &decap_action([0, 0, 0, 0, 1, 0, 0, 0]),
+                "set_decap_ports",
+            ),
+            Err(AsicError::AsicUnsupported(_))
+        ));
+        assert!(matches!(
+            pack_decap_bitmap(
+                &decap_action([1 << 32, 0, 0, 0, 0, 0, 0, 0]),
+                "set_decap_ports",
+            ),
+            Err(AsicError::Internal(_))
+        ));
+
+        let mut missing = decap_action([0; 8]);
+        missing.args.pop();
+        assert!(matches!(
+            pack_decap_bitmap(&missing, "set_decap_ports"),
+            Err(AsicError::Internal(_))
+        ));
+
+        let mut wrong_type = decap_action([0; 8]);
+        wrong_type.args[0].value = ValueTypes::Ptr(vec![0; 4]);
+        assert!(matches!(
+            pack_decap_bitmap(&wrong_type, "set_decap_ports"),
+            Err(AsicError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn mac_param_serializes_for_sidecar_lite() {
+        let mac = [0xa8, 0x40, 0x25, 0x00, 0x00, 0x01];
+        let as_u64 =
+            action("rewrite", vec![("mac", ValueTypes::U64(0xa840_2500_0001))]);
+        let mut expected = mac.to_vec();
+        expected.reverse();
+        assert_eq!(mac_param(&as_u64, "rewrite", "mac").unwrap(), expected);
+
+        let as_ptr =
+            action("rewrite", vec![("mac", ValueTypes::Ptr(mac.to_vec()))]);
+        assert_eq!(mac_param(&as_ptr, "rewrite", "mac").unwrap(), mac);
+
+        let short = action(
+            "rewrite",
+            vec![("mac", ValueTypes::Ptr(mac[..5].to_vec()))],
+        );
+        assert!(matches!(
+            mac_param(&short, "rewrite", "mac"),
+            Err(AsicError::Internal(_))
+        ));
+        assert!(matches!(
+            mac_param(&as_u64, "rewrite", "dst_mac"),
+            Err(AsicError::Internal(_))
+        ));
+    }
+
+    #[test]
+    fn forward_to_sled_serializes_for_sidecar_lite() {
+        let target: std::net::Ipv6Addr =
+            "fd00:1122:3344:101::1".parse().unwrap();
+        let data = action(
+            "forward_ipv4_to",
+            vec![
+                ("target", ValueTypes::Ptr(target.octets().to_vec())),
+                ("vni", ValueTypes::U64(0x0012_3456)),
+                ("inner_mac", ValueTypes::U64(0xa840_2500_0001)),
+            ],
+        );
+        let (name, params) =
+            forward_to_sled_params("forward_ipv4_to", data).unwrap();
+        assert_eq!(name, "forward_to_sled");
+
+        let mut expected = target.octets().to_vec();
+        expected.reverse();
+        expected.extend_from_slice(&[0x56, 0x34, 0x12]);
+        expected.extend_from_slice(&[0x01, 0x00, 0x00, 0x25, 0x40, 0xa8]);
+        assert_eq!(params, expected);
+
+        let unknown = action(
+            "forward_ipv4_to",
+            vec![
+                ("target", ValueTypes::Ptr(target.octets().to_vec())),
+                ("extra", ValueTypes::U64(0)),
+            ],
+        );
+        assert!(matches!(
+            forward_to_sled_params("forward_ipv4_to", unknown),
+            Err(AsicError::Internal(_))
         ));
     }
 

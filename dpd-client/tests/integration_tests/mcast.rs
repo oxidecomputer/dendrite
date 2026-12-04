@@ -5465,7 +5465,8 @@ async fn test_external_group_nat_target_validation() -> TestResult {
         Some(&valid_nat_target),
     );
 
-    // Delete external group first since it references the internal group via NAT target
+    // Delete external group first since it references the internal group via
+    // NAT target
     cleanup_test_group(switch, created_external.group_ip.into(), &TEST_TAG)
         .await
         .unwrap();

@@ -10,9 +10,16 @@ use std::str::FromStr;
 use crate::latest::network::{
     InstanceTarget, NatTarget, Vni, VniError, VniParseError,
 };
-use crate::v1;
 
 impl Vni {
+    /// Maximum Geneve VNI value.
+    ///
+    /// Virtual Network Identifiers are constrained to 24-bit values per the
+    /// Geneve specification ([RFC 8926] §3.4).
+    ///
+    /// [RFC 8926]: https://www.rfc-editor.org/rfc/rfc8926.html
+    pub const MAX_VNI: u32 = 0xFF_FFFF;
+
     /// Create a validated VNI.
     ///
     /// # Errors
@@ -55,12 +62,6 @@ impl FromStr for Vni {
 impl fmt::Display for Vni {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
-    }
-}
-
-impl From<v1::network::Vni> for u32 {
-    fn from(vni: v1::network::Vni) -> Self {
-        vni.0
     }
 }
 

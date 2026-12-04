@@ -4,25 +4,60 @@
 //
 // Copyright 2026 Oxide Computer Company
 
+//! Multicast domains on the Tofino packet replication engine (PRE).
+//!
+//! The PRE replicates a packet along a replication tree, using the multicast
+//! group ID the ingress pipeline selects in `mcast_grp_a` or `mcast_grp_b`.
+//! A multicast group is a list of level 1 nodes (each with its own RID), and
+//! each level 1 node fans out to level 2 nodes (ports or LAGs)
+//! (TNA §5.7.3.1, §5.7.3.2). Egress sees a copy's RID as `egress_rid`. A
+//! level 1 node can also carry a level 1 exclusion ID (L1 XID),
+//! which prunes it from a replication.
+//!
+//! A domain here consists of one multicast group, created with a dpd group
+//! ID as its MGID. An underlay group owns two IDs: its external group ID,
+//! which the pipeline selects through `mcast_grp_a`, and its underlay group
+//! ID, through `mcast_grp_b`. External groups reuse their underlay group's IDs
+//! and map to no domains of their own.
+//!
+//! Each port that's added to a domain gets its own node, with the group's RID
+//! and L1 XID, as well as a single-port port map, associated with the
+//! domain's multicast group. Removing a port disassociates its node from the
+//! group before attempting to destroy it. If destruction fails, the node
+//! still occupies a PRE slot. The backend retains its handle in
+//! `detached_nodes` for a later retry. If adding a port fails and its node
+//! can't be destroyed either, the node stays with this port, and a later
+//! removal attempt then retries destruction.
+//!
+//! See the [Tofino Native Architecture] and `tofino1_base.p4`'s
+//! `ingress_intrinsic_metadata_for_tm_t` for these fields.
+//!
+//! [Tofino Native Architecture]: https://raw.githubusercontent.com/barefootnetworks/Open-Tofino/2c83863fd6665cf29dcc64381ee2c6ce8e4552d8/PUBLIC_Tofino-Native-Arch.pdf#page=27
+
 use std::collections::HashMap;
 
-use slog::{debug, error, info};
+use slog::{debug, error, info, warn};
 
 use crate::tofino_asic::bf_wrapper::*;
 use crate::tofino_asic::genpd::*;
 use crate::tofino_asic::{BF_MC_LAG_ARRAY_SIZE, BF_MC_PORT_ARRAY_SIZE};
-use crate::tofino_asic::{CheckError, Handle};
+use crate::tofino_asic::{CheckError, Handle, sde_error};
 
 use aal::{AsicError, AsicResult};
 
 pub struct DomainState {
     id: u16,
     mgrp_hdl: bf_mc_mgrp_hdl_t,
-    /// Ports whose node is associated with the `mgrp_hdl`, i.e. a port still
-    /// available for replication.
+    /// Node state keyed by port for `mgrp_hdl`. If both add and cleanup
+    /// operations fail, we keep the handle around unless the SDE reports
+    /// it missing.
+    ///
+    /// The SDE can clear the software association before the hardware
+    /// write fails. Port removal uses the handle to retry the destroy.
     ports: HashMap<u16, MulticastState>,
-    /// Nodes that are dissociated (or were never associated) but failed to
-    /// destroy. `destroy_detached_nodes` retries them.
+    /// Node handles retained for `destroy_detached_nodes` after a failed
+    /// destroy. Each was disassociated (`bf_mc_dissociate_node`) or never
+    /// associated with the group initially.
     detached_nodes: Vec<bf_mc_node_hdl_t>,
 }
 
@@ -119,7 +154,7 @@ fn associate_node(
     Ok(())
 }
 
-fn dissociate_node(
+fn detach_node_from_group(
     mcast_hdl: bf_mc_session_hdl_t,
     dev_id: bf_dev_id_t,
     mgrp_hdl: bf_mc_mgrp_hdl_t,
@@ -127,36 +162,74 @@ fn dissociate_node(
 ) -> AsicResult<()> {
     let res = unsafe {
         bf_mc_dissociate_node(mcast_hdl, dev_id, mgrp_hdl, node_hdl)
-            .check_error("dissociating multicast node from group")
+            .check_error("detaching multicast node from group")
     };
 
+    // `Exists` means the SDE already cleared this node's group in its software
+    // map from an earlier disassociation whose write list had failed.
     if let Err(AsicError::Exists(_)) = &res
-        && !node_is_associated(mcast_hdl, dev_id, node_hdl)?
+        && retained_node_assoc(mcast_hdl, dev_id, mgrp_hdl, node_hdl)?
+            == RetainedNode::Detached
     {
         return Ok(());
     }
     res
 }
 
-fn node_is_associated(
+/// The SDE's view of a node handle the backend retains for a domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedNode {
+    /// Associated with the domain's multicast group.
+    Associated,
+    /// Known to the SDE but associated to no group.
+    Detached,
+    /// No longer ours: the SDE does not know the handle, or the handle is
+    /// associated with another group. The SDE reuses freed handle numbers,
+    /// which means that a stale handle can name another domain's node.
+    ///
+    /// Callers forget the handle and never destroy or attach through it.
+    Gone,
+}
+
+/// Query the SDE's view of a node handle retained for `mgrp_hdl`.
+///
+/// The pinned SDE answers an unknown handle with `BF_INVALID_ARG`: the same
+/// status it returns for an invalid session or device, or a malformed handle.
+/// If `bf_mc_mgrp_get_count` succeeds for the same session and device,
+/// however, we treat the retained node handle as stale. A malformed handle
+/// lands there too; every retained handle came from `node_create`, and the
+/// callers only forget a stale handle, never act on it.
+fn retained_node_assoc(
     mcast_hdl: bf_mc_session_hdl_t,
     dev_id: bf_dev_id_t,
+    mgrp_hdl: bf_mc_mgrp_hdl_t,
     node_hdl: bf_mc_node_hdl_t,
-) -> AsicResult<bool> {
+) -> AsicResult<RetainedNode> {
     let mut is_associated = false;
-    unsafe {
+    let mut node_mgrp_hdl: bf_mc_mgrp_hdl_t = 0;
+    let status = unsafe {
         bf_mc_node_get_association(
             mcast_hdl,
             dev_id,
             node_hdl,
             &mut is_associated,
-            std::ptr::null_mut(),
+            &mut node_mgrp_hdl,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
-        .check_error("getting multicast node association")?;
+    };
+    match status {
+        BF_SUCCESS if !is_associated => Ok(RetainedNode::Detached),
+        BF_SUCCESS if node_mgrp_hdl == mgrp_hdl => Ok(RetainedNode::Associated),
+        BF_SUCCESS | BF_OBJECT_NOT_FOUND => Ok(RetainedNode::Gone),
+        BF_INVALID_ARG => {
+            let mut count = 0u32;
+            unsafe { bf_mc_mgrp_get_count(mcast_hdl, dev_id, &mut count) }
+                .check_error("checking multicast session")?;
+            Ok(RetainedNode::Gone)
+        }
+        err => Err(sde_error("getting multicast node association", err)),
     }
-    Ok(is_associated)
 }
 
 fn node_create(
@@ -201,7 +274,8 @@ fn node_destroy(
 ///
 /// Once the node is detached, a failed destroy on the underlying ASIC retains
 /// the handle in `detached_nodes` and still returns a non-error result because
-/// the port no longer replicates to subscribers.
+/// the SDE no longer counts the node as associated (see the NOTE on
+/// `domain_ports`).
 fn detach_node(
     log: &slog::Logger,
     bf: &BfCommon,
@@ -209,19 +283,39 @@ fn detach_node(
     node_hdl: bf_mc_node_hdl_t,
     detached_nodes: &mut Vec<bf_mc_node_hdl_t>,
 ) -> AsicResult<()> {
-    match dissociate_node(bf.mcast_hdl, bf.dev_id, mgrp_hdl, node_hdl) {
-        Ok(()) | Err(AsicError::Missing(_)) => {}
-        Err(e) => return Err(e),
+    match detach_node_from_group(bf.mcast_hdl, bf.dev_id, mgrp_hdl, node_hdl) {
+        Ok(()) => {}
+        Err(AsicError::Missing(_)) => {
+            if retained_node_assoc(bf.mcast_hdl, bf.dev_id, mgrp_hdl, node_hdl)?
+                == RetainedNode::Gone
+            {
+                return Ok(());
+            }
+        }
+        Err(e) => {
+            return match retained_node_assoc(
+                bf.mcast_hdl,
+                bf.dev_id,
+                mgrp_hdl,
+                node_hdl,
+            ) {
+                Ok(RetainedNode::Gone) => Ok(()),
+                _ => Err(e),
+            };
+        }
     }
 
-    if let Err(e) = node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
-        error!(
-            log,
-            "multicast node {:#x} detached but not destroyed: {:?}",
-            node_hdl,
-            e
-        );
-        detached_nodes.push(node_hdl);
+    match node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
+        Ok(()) | Err(AsicError::Missing(_)) => {}
+        Err(e) => {
+            error!(
+                log,
+                "multicast node detached but not destroyed";
+                "node_hdl" => format!("{node_hdl:#x}"),
+                "error" => ?e,
+            );
+            detached_nodes.push(node_hdl);
+        }
     }
     Ok(())
 }
@@ -235,16 +329,27 @@ fn destroy_detached_nodes(
 ) -> Option<AsicError> {
     let mut first_error = None;
     for node_hdl in std::mem::take(&mut domain.detached_nodes) {
-        if let Err(e) = node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
-            error!(
-                log,
-                "destroying detached multicast node {:#x} in domain {}: {:?}",
-                node_hdl,
-                domain.id,
-                e
-            );
-            first_error.get_or_insert(e);
-            domain.detached_nodes.push(node_hdl);
+        if let Ok(RetainedNode::Gone) = retained_node_assoc(
+            bf.mcast_hdl,
+            bf.dev_id,
+            domain.mgrp_hdl,
+            node_hdl,
+        ) {
+            continue;
+        }
+        match node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
+            Ok(()) | Err(AsicError::Missing(_)) => {}
+            Err(e) => {
+                error!(
+                    log,
+                    "failed to destroy detached multicast node";
+                    "node_hdl" => format!("{node_hdl:#x}"),
+                    "domain" => domain.id,
+                    "error" => ?e,
+                );
+                first_error.get_or_insert(e);
+                domain.detached_nodes.push(node_hdl);
+            }
         }
     }
     first_error
@@ -282,15 +387,23 @@ pub fn domains(hdl: &Handle) -> Vec<u16> {
     list
 }
 
+// NOTE: `bf_mc_node_get_association` reads the SDE's software map. Associate
+// and disassociate update that map before sending the write list, and a failed
+// send leaves the map changed. After such a failure this list can disagree
+// with what the hardware replicates, and dpd can't detect it.
 fn domain_ports(hdl: &Handle, domain: &DomainState) -> AsicResult<Vec<u16>> {
     let mut list = Vec::new();
     let bf = hdl.bf_get();
 
     for (port, mc) in &domain.ports {
-        match node_is_associated(bf.mcast_hdl, bf.dev_id, mc.node_hdl) {
-            Ok(true) => list.push(*port),
-            Ok(false) | Err(AsicError::Missing(_)) => {}
-            Err(e) => return Err(e),
+        if retained_node_assoc(
+            bf.mcast_hdl,
+            bf.dev_id,
+            domain.mgrp_hdl,
+            mc.node_hdl,
+        )? == RetainedNode::Associated
+        {
+            list.push(*port);
         }
     }
 
@@ -300,11 +413,7 @@ fn domain_ports(hdl: &Handle, domain: &DomainState) -> AsicResult<Vec<u16>> {
 
 /// Get the number of ports in a multicast domain.
 pub fn domain_port_count(hdl: &Handle, group_id: u16) -> AsicResult<usize> {
-    let domains = hdl.domains.lock().unwrap();
-    match domains.get(&group_id) {
-        Some(d) => domain_ports(hdl, d).map(|ports| ports.len()),
-        None => Err(AsicError::Missing("no such domain".to_string())),
-    }
+    domain_port_list(hdl, group_id).map(|ports| ports.len())
 }
 
 pub fn domain_port_list(hdl: &Handle, group_id: u16) -> AsicResult<Vec<u16>> {
@@ -332,20 +441,39 @@ pub fn domain_add_port(
     }?;
 
     let bf = hdl.bf_get();
-    if let Some(mc) = domain.ports.get(&port) {
-        if node_is_associated(bf.mcast_hdl, bf.dev_id, mc.node_hdl)? {
-            return Err(AsicError::Exists(format!(
-                "port {port} already in multicast domain {group_id}"
-            )));
-        }
-
-        return associate_node(
+    if let Some(node_hdl) = domain.ports.get(&port).map(|mc| mc.node_hdl) {
+        match retained_node_assoc(
             bf.mcast_hdl,
             bf.dev_id,
             domain.mgrp_hdl,
-            mc.node_hdl,
-            level_1_excl_id,
-        );
+            node_hdl,
+        )? {
+            RetainedNode::Associated => {
+                return Err(AsicError::Exists(format!(
+                    "port {port} already in multicast domain {group_id}"
+                )));
+            }
+            RetainedNode::Detached => {
+                return associate_node(
+                    bf.mcast_hdl,
+                    bf.dev_id,
+                    domain.mgrp_hdl,
+                    node_hdl,
+                    level_1_excl_id,
+                );
+            }
+            // The SDE may have reused this handle for another group.
+            RetainedNode::Gone => {
+                warn!(
+                    hdl.log,
+                    "dropping stale multicast node handle";
+                    "node_hdl" => format!("{node_hdl:#x}"),
+                    "domain" => group_id,
+                    "port" => port,
+                );
+                domain.ports.remove(&port);
+            }
+        }
     }
 
     destroy_detached_nodes(&hdl.log, &bf, domain);
@@ -379,12 +507,42 @@ pub fn domain_add_port(
             Ok(())
         }
         Err(e) => {
-            if let Err(x) = node_destroy(bf.mcast_hdl, bf.dev_id, mc.node_hdl) {
-                error!(
-                    hdl.log,
-                    "post-failure multicast cleanup failed: {:?}", x
-                );
-                domain.detached_nodes.push(mc.node_hdl);
+            match node_destroy(bf.mcast_hdl, bf.dev_id, mc.node_hdl) {
+                Ok(()) | Err(AsicError::Missing(_)) => {}
+                Err(x) => {
+                    let node_hdl = mc.node_hdl;
+                    let retained = match retained_node_assoc(
+                        bf.mcast_hdl,
+                        bf.dev_id,
+                        domain.mgrp_hdl,
+                        node_hdl,
+                    ) {
+                        Ok(RetainedNode::Gone) => "none",
+                        assoc => {
+                            domain.ports.insert(port, mc);
+                            match assoc {
+                                Ok(RetainedNode::Associated) => {
+                                    "associated port"
+                                }
+                                Ok(RetainedNode::Detached) => {
+                                    "unassociated port"
+                                }
+                                _ => "port, association unknown",
+                            }
+                        }
+                    };
+                    // TODO: count this path in a stat. It requires two SDE
+                    // failures in a row, which makes a log line easy to miss.
+                    error!(
+                        hdl.log,
+                        "post-failure multicast cleanup failed";
+                        "node_hdl" => format!("{node_hdl:#x}"),
+                        "domain" => group_id,
+                        "port" => port,
+                        "retained_as" => retained,
+                        "error" => ?x,
+                    );
+                }
             }
             Err(e)
         }
@@ -500,6 +658,18 @@ pub fn domain_destroy(hdl: &Handle, group_id: u16) -> AsicResult<()> {
             Ok(())
         }
         Err(e) => {
+            // Not a transient-error retry. The SDE removes the group from its
+            // map before sending out the write list. If this send op fails, a
+            // second destroy reports `Missing` and the stale domain entry can
+            // be dropped.
+            //
+            // See `bf_mc_mgrp_destroy` in
+            // https://github.com/p4lang/open-p4studio/blob/dd5906624cd588ab6a9b22149891fb317403461c/pkgsrc/bf-drivers/src/mc_mgr/mc_mgr_intf.c#L396-L441
+            //
+            // NOTE: if `mc_mgr_mgrp_destroy` fails inside the SDE, the MGID is
+            // marked free but its record remains, with subsequent destroys or
+            // creates of this ID failing. dpd can't repair this and it needs an
+            // SDE fix or a restart.
             if matches!(
                 mgrp_destroy(bf.mcast_hdl, bf.dev_id, mgrp_hdl),
                 Ok(()) | Err(AsicError::Missing(_))
@@ -508,6 +678,27 @@ pub fn domain_destroy(hdl: &Handle, group_id: u16) -> AsicResult<()> {
             }
             Err(e)
         }
+    }
+}
+
+/// Retry destroying a domain's detached nodes.
+///
+/// If any destroy fails, return the first error and retain the failed
+/// handles in the domain for retry.
+pub fn domain_destroy_detached(hdl: &Handle, group_id: u16) -> AsicResult<()> {
+    let mut domains = hdl.domains.lock().unwrap();
+    let domain = domains
+        .get_mut(&group_id)
+        .ok_or_else(|| AsicError::Missing("no such domain".to_string()))?;
+
+    if domain.detached_nodes.is_empty() {
+        return Ok(());
+    }
+
+    let bf = hdl.bf_get();
+    match destroy_detached_nodes(&hdl.log, &bf, domain) {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 

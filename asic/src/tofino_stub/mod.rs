@@ -73,11 +73,14 @@ impl AsicMulticastOps for StubHandle {
     }
     fn mc_port_count(&self, group_id: u16) -> AsicResult<usize> {
         let mc_data = self.mc_data.lock().unwrap();
-        mc_data.domain_port_count(group_id)
+        mc_data.domain_port_list(group_id).map(|ports| ports.len())
     }
     fn mc_port_list(&self, group_id: u16) -> AsicResult<Vec<u16>> {
         let mc_data = self.mc_data.lock().unwrap();
         mc_data.domain_port_list(group_id)
+    }
+    fn mc_destroy_detached(&self, _group_id: u16) -> AsicResult<()> {
+        Ok(())
     }
     fn mc_port_add(
         &self,

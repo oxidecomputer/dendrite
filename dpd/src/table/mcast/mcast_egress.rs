@@ -10,6 +10,7 @@ use std::fmt;
 
 use aal::{ActionParse, MatchParse};
 use aal_macros::*;
+use common::ports::{PORT_COUNT_QSFP, PORT_COUNT_REAR, PortId};
 use dpd_types::{mcast::MulticastGroupId, table};
 use slog::debug;
 
@@ -179,6 +180,14 @@ pub(crate) fn reset_bitmap_table(s: &Switch) -> DpdResult<()> {
     s.table_clear(TableType::McastEgressDecapPorts)
 }
 
+pub(crate) fn decap_port_index(port: PortId) -> u8 {
+    match port {
+        PortId::Qsfp(p) => p.as_u8(),
+        PortId::Rear(p) => PORT_COUNT_QSFP + p.as_u8(),
+        PortId::Internal(p) => PORT_COUNT_QSFP + PORT_COUNT_REAR + p.as_u8(),
+    }
+}
+
 /// Set a port ID entry to the port ID table for converting ASIC port IDs
 /// to port numbers.
 pub(crate) fn set_port_mapping_entry(
@@ -189,7 +198,8 @@ pub(crate) fn set_port_mapping_entry(
 
     let (port, _) = s.asic_id_to_port_link(asic_port_id)?;
 
-    let action_data = PortIdAction::SetPortNumber { port_number: port.as_u8() };
+    let action_data =
+        PortIdAction::SetPortNumber { port_number: decap_port_index(port) };
 
     debug!(s.log, "add port id entry {match_key} -> {action_data:?}");
 
@@ -211,7 +221,8 @@ pub(crate) fn update_port_mapping_entry(
 
     let (port, _) = s.asic_id_to_port_link(asic_port_id)?;
 
-    let action_data = PortIdAction::SetPortNumber { port_number: port.as_u8() };
+    let action_data =
+        PortIdAction::SetPortNumber { port_number: decap_port_index(port) };
 
     debug!(s.log, "update port id entry {match_key} -> {action_data:?}");
 
