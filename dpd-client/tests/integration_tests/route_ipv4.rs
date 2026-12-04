@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use crate::integration_tests::common;
 use crate::integration_tests::common::PktCallbacks;
 use crate::integration_tests::common::prelude::*;
+use crate::integration_tests::counters;
 use crate::integration_tests::counters::check_counter_incremented;
 use crate::integration_tests::counters::check_counter_unchanged;
 use crate::integration_tests::counters::one_counted_test;
@@ -1199,6 +1200,56 @@ async fn test_multipath_mixed_delete() -> TestResult {
         .route_ipv4_get(&cidr)
         .await
         .expect_err("route should be gone after deleting all targets");
+
+    Ok(())
+}
+
+/// IPv4 first fragments are dropped.
+#[tokio::test]
+#[ignore]
+async fn drop_first_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut conf = RouteTest::default();
+    conf.ctrl.modify_pkt = PktCallbacks::first_fragment;
+    conf.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::test_route_ipv4_unicast_impl(switch, conf).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// IPv4 non-first fragments are dropped.
+#[tokio::test]
+#[ignore]
+async fn drop_last_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut conf = RouteTest::default();
+    conf.ctrl.modify_pkt = PktCallbacks::last_fragment;
+    conf.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::test_route_ipv4_unicast_impl(switch, conf).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
 
     Ok(())
 }
