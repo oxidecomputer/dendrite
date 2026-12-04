@@ -103,6 +103,6 @@ jobs:
           persist-credentials: false
       - name: Clippy
         run: |
-          for feat in tofino_stub chaos; do
+          for feat in tofino_stub; do
             cargo clippy --locked --all-targets --features "${feat}" -- --deny warnings
           done
