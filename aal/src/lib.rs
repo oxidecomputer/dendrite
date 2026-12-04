@@ -109,11 +109,11 @@ pub enum AsicError {
     Synthetic(String),
     /// A general indication that a caller is trying to create something that
     /// already exists.
-    #[error("Already exists")]
-    Exists,
+    #[error("Already exists: {}", .0)]
+    Exists(String),
     /// A general indication that a caller is trying to modify something that
     /// is not present.
-    #[error("Missing")]
+    #[error("Missing: {}", .0)]
     Missing(String),
 }
 
@@ -125,6 +125,10 @@ pub trait AsicMulticastOps {
 
     /// For a given multicast group, return the number of ports assigned to it.
     fn mc_port_count(&self, group_id: u16) -> AsicResult<usize>;
+
+    /// For a given multicast group, return the ASIC identifiers of the ports
+    /// assigned to it.
+    fn mc_port_list(&self, group_id: u16) -> AsicResult<Vec<AsicId>>;
 
     /// Add a port to a multicast group. The port is identified using its ASIC
     /// identifier.
@@ -145,6 +149,12 @@ pub trait AsicMulticastOps {
 
     /// Destroy a multicast group.
     fn mc_group_destroy(&self, group_id: u16) -> AsicResult<()>;
+
+    /// Retry destroying a multicast group's detached nodes.
+    ///
+    /// Detached nodes are outside the group's replication tree. If a destroy
+    /// fails, the backend returns an error and keeps the handle for retry.
+    fn mc_destroy_detached(&self, group_id: u16) -> AsicResult<()>;
 
     /// Check if a multicast group exists.
     fn mc_group_exists(&self, group_id: u16) -> bool {
@@ -275,6 +285,9 @@ pub trait TableOps<H: AsicOps> {
         Self: Sized;
 
     fn size(&self) -> usize;
+
+    /// Number of entries in the same table view used by insert and delete.
+    fn occupancy(&self, hdl: &H) -> AsicResult<u32>;
     fn clear(&self, hdl: &H) -> AsicResult<()>;
     fn entry_add<M: MatchParse + Hash, A: ActionParse>(
         &self,

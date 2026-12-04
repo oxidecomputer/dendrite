@@ -25,6 +25,7 @@ bf_mc_mgrp_destroy
 bf_mc_mgrp_get_count
 bf_mc_node_create
 bf_mc_node_destroy
+bf_mc_node_get_association
 bf_mc_node_update
 bf_mc_associate_node
 bf_mc_dissociate_node
@@ -67,6 +68,7 @@ bf_rt_key_field_get_value
 
 bf_rt_session_create
 bf_rt_table_size_get
+bf_rt_table_usage_get
 bf_rt_table_entry_add
 bf_rt_table_entry_mod
 bf_rt_table_entry_del

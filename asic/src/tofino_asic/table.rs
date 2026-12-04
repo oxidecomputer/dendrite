@@ -727,6 +727,33 @@ impl aal::TableOps<Handle> for Table {
         self.info.size
     }
 
+    /// Read the table's entry count from the SDE's software state, the same
+    /// view the SDE checks when an add needs additional space.
+    ///
+    /// The bindings omit `BFRT_GENERIC_FLAGS`, which retains only the
+    /// deprecated read-flag form of `bf_rt_table_usage_get`. Its wrapper maps
+    /// `ENTRY_READ_FROM_SW` to `GET_FROM_SW` (see the [C frontend] and the
+    /// [flag conversion]).
+    ///
+    /// [C frontend]: https://github.com/p4lang/open-p4studio/blob/dd5906624cd588ab6a9b22149891fb317403461c/pkgsrc/bf-drivers/src/bf_rt/c_frontend/bf_rt_table_c.cpp#L582-L601
+    /// [flag conversion]: https://github.com/p4lang/open-p4studio/blob/dd5906624cd588ab6a9b22149891fb317403461c/pkgsrc/bf-drivers/src/bf_rt/bf_rt_common/bf_rt_table_impl.cpp#L457-L466
+    fn occupancy(&self, hdl: &Handle) -> AsicResult<u32> {
+        let bf = hdl.bf_get();
+        let mut count = 0;
+        unsafe {
+            bf_rt_table_usage_get(
+                self.rt_hdl,
+                bf.rt_sess,
+                &TGT,
+                &mut count,
+                bf_rt_entry_read_flag__ENTRY_READ_FROM_SW,
+            )
+        }
+        .check_error("reading table occupancy")
+        .log_error(hdl)?;
+        Ok(count)
+    }
+
     fn entry_add<M: MatchParse, A: ActionParse>(
         &self,
         hdl: &Handle,
@@ -739,7 +766,7 @@ impl aal::TableOps<Handle> for Table {
         let data_hdl = self.data_to_asic(&action)?;
 
         let bf = hdl.bf_get();
-        unsafe {
+        let res = unsafe {
             bf_rt_table_entry_add(
                 self.rt_hdl,
                 bf.rt_sess,
@@ -748,8 +775,8 @@ impl aal::TableOps<Handle> for Table {
                 data_hdl.data_hdl,
             )
         }
-        .check_error("adding entry")
-        .log_error(hdl)
+        .check_error("adding entry");
+        log_unexpected_error(res, hdl)
     }
 
     fn entry_update<M: MatchParse, A: ActionParse>(
@@ -764,7 +791,7 @@ impl aal::TableOps<Handle> for Table {
         let data_hdl = self.data_to_asic(&action)?;
 
         let bf = hdl.bf_get();
-        unsafe {
+        let res = unsafe {
             bf_rt_table_entry_mod(
                 self.rt_hdl,
                 bf.rt_sess,
@@ -773,8 +800,8 @@ impl aal::TableOps<Handle> for Table {
                 data_hdl.data_hdl,
             )
         }
-        .check_error("updating entry")
-        .log_error(hdl)
+        .check_error("updating entry");
+        log_unexpected_error(res, hdl)
     }
 
     fn entry_del<M: MatchParse>(
@@ -785,7 +812,7 @@ impl aal::TableOps<Handle> for Table {
         let key_hdl = self.key_to_asic(key.key_to_ir()?)?;
 
         let bf = hdl.bf_get();
-        unsafe {
+        let res = unsafe {
             bf_rt_table_entry_del(
                 self.rt_hdl,
                 bf.rt_sess,
@@ -793,8 +820,8 @@ impl aal::TableOps<Handle> for Table {
                 key_hdl.key_hdl,
             )
         }
-        .check_error("deleting entry")
-        .log_error(hdl)
+        .check_error("deleting entry");
+        log_unexpected_error(res, hdl)
     }
 
     fn get_entries<M: MatchParse, A: ActionParse>(
@@ -874,5 +901,12 @@ impl aal::TableOps<Handle> for Table {
         }
 
         Ok(values)
+    }
+}
+
+fn log_unexpected_error(res: AsicResult<()>, hdl: &Handle) -> AsicResult<()> {
+    match res {
+        Err(AsicError::Exists(_) | AsicError::Missing(_)) => res,
+        res => res.log_error(hdl),
     }
 }

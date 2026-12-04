@@ -80,6 +80,10 @@ impl AsicMulticastOps for Handle {
         mcast::domain_port_count(self, group_id)
     }
 
+    fn mc_port_list(&self, group_id: u16) -> AsicResult<Vec<u16>> {
+        mcast::domain_port_list(self, group_id)
+    }
+
     fn mc_port_add(
         &self,
         group_id: u16,
@@ -100,6 +104,10 @@ impl AsicMulticastOps for Handle {
 
     fn mc_group_destroy(&self, group_id: u16) -> AsicResult<()> {
         mcast::domain_destroy(self, group_id)
+    }
+
+    fn mc_destroy_detached(&self, group_id: u16) -> AsicResult<()> {
+        mcast::domain_destroy_detached(self, group_id)
     }
 
     fn mc_group_exists(&self, group_id: u16) -> bool {
@@ -459,7 +467,7 @@ impl Handle {
 
 pub fn sde_error(ctx: impl ToString, err: bf_status_t) -> AsicError {
     match err {
-        bf_wrapper::BF_ALREADY_EXISTS => AsicError::Exists,
+        bf_wrapper::BF_ALREADY_EXISTS => AsicError::Exists(ctx.to_string()),
         bf_wrapper::BF_OBJECT_NOT_FOUND => AsicError::Missing(ctx.to_string()),
         _ => AsicError::SdeError {
             ctx: ctx.to_string(),

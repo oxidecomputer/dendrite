@@ -7,16 +7,62 @@
 //! General types used throughout Dendrite.
 
 use aal::AsicError;
+use common::MCAST_GROUP_REFERENCED_ERROR_CODE;
+use common::MCAST_REPAIR_PENDING_ERROR_CODE;
+use common::MCAST_TAG_MISMATCH_ERROR_CODE;
+use common::MISSING_NAT_TARGET_ERROR_CODE;
 use common::ROLLBACK_FAILURE_ERROR_CODE;
 use common::SmfError;
 use common::ports::PortId;
 use common::ports::QsfpPort;
 use dpd_types::link::LinkId;
-use std::{convert, net::IpAddr};
+use nonempty::NonEmpty;
+use std::{convert, net::IpAddr, time::Duration};
 use transceiver_controller::Error as TransceiverError;
 
+/// Suggested/hinted `Retry-After` delay for multicast repair.
+///
+/// The delay matches ddmd's periodic sweep interval. Clients may choose their
+/// own retry timing. Repair runs when a request touches the group, including
+/// a read or a list.
+const MCAST_REPAIR_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Result of any operation that can fail with a [`DpdError`].
 pub type DpdResult<T> = Result<T, DpdError>;
 
+/// Combine an initial failure with the outcome after unwinding it.
+///
+/// Returns `initial` when the undo succeeded, and a [`DpdError::Unwind`]
+/// containing the initial error and rollback failures when it did not. The HTTP
+/// mapping returns a 500 and flags the rollback through the
+/// `ROLLBACK_FAILURE_ERROR_CODE` error code.
+///
+/// For an existing `Unwind`, this appends the new failure to its unwind list.
+pub(crate) fn after_unwind(
+    initial: DpdError,
+    unwind_outcome: DpdResult<()>,
+) -> DpdError {
+    match (initial, unwind_outcome) {
+        (initial, Ok(())) => initial,
+        (DpdError::Unwind { initial, mut unwind }, Err(e)) => {
+            unwind.push(e);
+            DpdError::Unwind { initial, unwind }
+        }
+        (initial, Err(unwind)) => DpdError::Unwind {
+            initial: Box::new(initial),
+            unwind: Box::new(NonEmpty::new(unwind)),
+        },
+    }
+}
+
+fn display_unwind(unwind: &NonEmpty<DpdError>) -> String {
+    unwind.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+/// The possible failures the dataplane daemon can report.
+// The `From<DpdError> for dropshot::HttpError` implementation maps each
+// variant to a status code; each new variant added here needs a decision about
+// what the client will see.
 #[derive(Debug, thiserror::Error)]
 pub enum DpdError {
     #[error("I/O error: {0:?}")]
@@ -27,6 +73,14 @@ pub enum DpdError {
     Exists(String),
     #[error("Resource is busy: {0}")]
     Busy(String),
+    #[error("Multicast repair pending: {0}")]
+    McastRepairPending(String),
+    #[error("Multicast tag mismatch: {0}")]
+    McastTagMismatch(String),
+    #[error("Multicast group referenced: {0}")]
+    McastGroupReferenced(String),
+    #[error("Missing NAT target: {0}")]
+    MissingNatTarget(String),
     #[error("Resource is missing: {0}")]
     Missing(String),
     #[error("Invalid argument: {0}")]
@@ -35,6 +89,14 @@ pub enum DpdError {
     Faulted(String),
     #[error("Table {0} is full")]
     TableFull(String),
+    /// The cached count reports that the table is full, but it may be stale
+    /// after a failed deletion or clearing, and re-reading it from the backend
+    /// failed.
+    ///
+    /// Reporting `TableFull` with this error could reject an insertion the
+    /// table has room for. A retry can succeed once the count reads again.
+    #[error("Table {table} entry count unavailable: {source}")]
+    TableCountUnavailable { table: String, source: Box<AsicError> },
     #[error("Invalid route: {0}")]
     InvalidRoute(String),
     #[error("SMF error: {0}")]
@@ -63,8 +125,8 @@ pub enum DpdError {
     NoLanesAvailable { port_id: PortId },
     #[error("Port \"{port_id}\" is not a QSFP port")]
     NotAQsfpPort { port_id: PortId },
-    #[error("Unwind: initial: {initial}, unwind: {unwind}")]
-    Unwind { initial: Box<DpdError>, unwind: Box<DpdError> },
+    #[error("Unwind: initial: {initial}, unwind: {}", display_unwind(.unwind))]
+    Unwind { initial: Box<DpdError>, unwind: Box<NonEmpty<DpdError>> },
     #[error("No transceiver controller initialized")]
     NoTransceiverController,
     #[error("Failed to operate on transceivers")]
@@ -159,10 +221,11 @@ impl convert::From<DpdError> for dropshot::HttpError {
                     headers: None,
                 }
             }
-            DpdError::Switch(AsicError::Exists) => {
-                dropshot::HttpError::for_client_error_with_status(
+            DpdError::Switch(AsicError::Exists(msg)) => {
+                dropshot::HttpError::for_client_error(
                     None,
                     dropshot::ClientErrorStatusCode::CONFLICT,
+                    msg,
                 )
             }
             DpdError::Switch(AsicError::Synthetic(message)) => {
@@ -187,6 +250,9 @@ impl convert::From<DpdError> for dropshot::HttpError {
                 external_message: e,
                 headers: None,
             },
+            e @ DpdError::TableCountUnavailable { .. } => {
+                dropshot::HttpError::for_unavail(None, e.to_string())
+            }
             DpdError::InvalidRoute(e) => {
                 dropshot::HttpError::for_bad_request(None, e)
             }
@@ -196,23 +262,48 @@ impl convert::From<DpdError> for dropshot::HttpError {
             DpdError::Io(e) => {
                 dropshot::HttpError::for_internal_error(e.to_string())
             }
-            DpdError::Exists(e) => {
-                dropshot::HttpError::for_client_error_with_status(
-                    Some(e),
-                    dropshot::ClientErrorStatusCode::CONFLICT,
-                )
-            }
+            DpdError::Exists(e) => dropshot::HttpError::for_client_error(
+                None,
+                dropshot::ClientErrorStatusCode::CONFLICT,
+                e,
+            ),
             DpdError::Busy(e) => {
                 dropshot::HttpError::for_unavail(None, e.to_string())
             }
-            DpdError::Missing(e) => {
-                dropshot::HttpError::for_client_error_with_status(
-                    Some(e),
-                    dropshot::ClientErrorStatusCode::NOT_FOUND,
+            DpdError::McastRepairPending(e) => {
+                let mut err = dropshot::HttpError::for_unavail(
+                    Some(MCAST_REPAIR_PENDING_ERROR_CODE.into()),
+                    e,
+                );
+                err.add_header(
+                    "retry-after",
+                    MCAST_REPAIR_RETRY_AFTER.as_secs().to_string(),
+                )
+                .expect("retry-after is a valid header");
+                err
+            }
+            DpdError::MissingNatTarget(e) => {
+                dropshot::HttpError::for_client_error(
+                    Some(MISSING_NAT_TARGET_ERROR_CODE.into()),
+                    dropshot::ClientErrorStatusCode::CONFLICT,
+                    e,
                 )
             }
+            DpdError::Missing(e) => dropshot::HttpError::for_not_found(None, e),
             DpdError::Invalid(e) => {
                 dropshot::HttpError::for_bad_request(None, e)
+            }
+            DpdError::McastTagMismatch(e) => {
+                dropshot::HttpError::for_bad_request(
+                    Some(MCAST_TAG_MISMATCH_ERROR_CODE.into()),
+                    e,
+                )
+            }
+            DpdError::McastGroupReferenced(e) => {
+                dropshot::HttpError::for_bad_request(
+                    Some(MCAST_GROUP_REFERENCED_ERROR_CODE.into()),
+                    e,
+                )
             }
             DpdError::Faulted(e) => {
                 dropshot::HttpError::for_bad_request(None, e)
@@ -255,7 +346,8 @@ impl convert::From<DpdError> for dropshot::HttpError {
                 error_code: Some(ROLLBACK_FAILURE_ERROR_CODE.into()),
                 external_message: "inconsistent internal state".into(),
                 internal_message: format!(
-                    "rollback error: initial: {initial}, unwind: {unwind}"
+                    "rollback error: initial: {initial}, unwind: {}",
+                    display_unwind(&unwind)
                 ),
                 headers: None,
             },
@@ -316,6 +408,18 @@ impl convert::From<common::network::VlanError> for DpdError {
 
 impl convert::From<dpd_types::mcast::Error> for DpdError {
     fn from(err: dpd_types::mcast::Error) -> Self {
+        DpdError::Invalid(err.to_string())
+    }
+}
+
+impl convert::From<dpd_types::mcast::ExternalMulticastIpError> for DpdError {
+    fn from(err: dpd_types::mcast::ExternalMulticastIpError) -> Self {
+        DpdError::Invalid(err.to_string())
+    }
+}
+
+impl convert::From<dpd_types::mcast::MulticastTagParseError> for DpdError {
+    fn from(err: dpd_types::mcast::MulticastTagParseError) -> Self {
         DpdError::Invalid(err.to_string())
     }
 }

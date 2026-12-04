@@ -30,11 +30,10 @@ use dpd_types::link::{
     LinkIpv6Path, LinkPath, LinkUpCounter, LinkView, MsDuration, TfportData,
 };
 use dpd_types::loopback::{LoopbackIpv4Path, LoopbackIpv6Path};
-use dpd_types::mcast::UnderlayMulticastIpv6;
 use dpd_types::mcast::{
-    MulticastGroupCreateExternalEntry, MulticastGroupCreateUnderlayEntry,
-    MulticastGroupExternalResponse, MulticastGroupIpParam,
-    MulticastGroupResponse, MulticastGroupTagQuery,
+    MulticastExternalGroupIpParam, MulticastGroupCreateExternalEntry,
+    MulticastGroupCreateUnderlayEntry, MulticastGroupExternalResponse,
+    MulticastGroupIpParam, MulticastGroupResponse, MulticastGroupTagQuery,
     MulticastGroupUnderlayResponse, MulticastGroupUpdateExternalEntry,
     MulticastGroupUpdateUnderlayEntry, MulticastTagPath,
     MulticastUnderlayGroupIpParam,
@@ -68,7 +67,6 @@ use dpd_types::switch_port::{Led, LedState, ManagementMode, SwitchPortView};
 use dpd_types::table;
 use dpd_types::table::TableParam;
 use dpd_types::transceivers::{Datapath, Monitors, PowerState, Transceiver};
-use dpd_types_versions::{v1, v7, v8};
 use dropshot::BuildError;
 use dropshot::ClientErrorStatusCode;
 use dropshot::ClientSpecifiesVersionInHeader;
@@ -107,7 +105,7 @@ use crate::switch_port::FixedSideDevice;
 use crate::types::DpdError;
 use crate::{Switch, arp, loopback, ports, route};
 use common::attached_subnet::AttachedSubnetEntry;
-use common::nat::{Ipv4Nat, Ipv6Nat};
+use common::nat::IpNat;
 use common::network::{InstanceTarget, MacAddr, NatTarget};
 use common::ports::PortId;
 use common::ports::QsfpPort;
@@ -1409,7 +1407,7 @@ impl DpdApi for DpdApiImpl {
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<NatIpv6Path>,
         query: Query<PaginationParams<EmptyScanParams, NatToken>>,
-    ) -> Result<HttpResponseOk<ResultsPage<Ipv6Nat>>, HttpError> {
+    ) -> Result<HttpResponseOk<ResultsPage<IpNat<Ipv6Addr>>>, HttpError> {
         let switch: &Switch = rqctx.context();
         let params = path.into_inner();
         let pag_params = query.into_inner();
@@ -1429,7 +1427,7 @@ impl DpdApi for DpdApiImpl {
         Ok(HttpResponseOk(ResultsPage::new(
             entries,
             &EmptyScanParams {},
-            |e: &Ipv6Nat, _| NatToken { port: e.low },
+            |e: &IpNat<Ipv6Addr>, _| NatToken { port: e.low },
         )?))
     }
 
@@ -1519,7 +1517,7 @@ impl DpdApi for DpdApiImpl {
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<NatIpv4Path>,
         query: Query<PaginationParams<EmptyScanParams, NatToken>>,
-    ) -> Result<HttpResponseOk<ResultsPage<Ipv4Nat>>, HttpError> {
+    ) -> Result<HttpResponseOk<ResultsPage<IpNat<Ipv4Addr>>>, HttpError> {
         let switch: &Switch = rqctx.context();
         let params = path.into_inner();
         let pag_params = query.into_inner();
@@ -1540,7 +1538,7 @@ impl DpdApi for DpdApiImpl {
         Ok(HttpResponseOk(ResultsPage::new(
             entries,
             &EmptyScanParams {},
-            |e: &Ipv4Nat, _| NatToken { port: e.low },
+            |e: &IpNat<Ipv4Addr>, _| NatToken { port: e.low },
         )?))
     }
 
@@ -1980,7 +1978,7 @@ impl DpdApi for DpdApiImpl {
         let switch: &Switch = rqctx.context();
         let entry = group.into_inner();
 
-        mcast::add_group_external(switch, entry)
+        mcast::api::add_group_external(switch, entry)
             .map(HttpResponseCreated)
             .map_err(HttpError::from)
     }
@@ -1993,7 +1991,7 @@ impl DpdApi for DpdApiImpl {
         let switch: &Switch = rqctx.context();
         let entry = group.into_inner();
 
-        mcast::add_group_internal(switch, entry)
+        mcast::api::add_group_underlay(switch, entry)
             .map(HttpResponseCreated)
             .map_err(HttpError::from)
     }
@@ -2007,26 +2005,16 @@ impl DpdApi for DpdApiImpl {
         let ip = path.into_inner().group_ip;
         let tag = query.into_inner().tag;
 
-        mcast::del_group(switch, ip, tag.as_ref())
+        mcast::api::del_group(switch, ip, tag.as_ref())
             .map(|_| HttpResponseDeleted())
             .map_err(HttpError::from)
     }
 
-    async fn multicast_group_delete_v1(
-        rqctx: RequestContext<Arc<Switch>>,
-        path: Path<v1::mcast::MulticastGroupIpParam>,
-    ) -> Result<HttpResponseDeleted, HttpError> {
-        let switch: &Switch = rqctx.context();
-        let ip = path.into_inner().group_ip;
-
-        let existing_tag = mcast::get_group(switch, ip)
-            .map_err(HttpError::from)?
-            .tag()
-            .to_string();
-
-        mcast::del_group(switch, ip, &existing_tag)
-            .map(|_| HttpResponseDeleted())
-            .map_err(HttpError::from)
+    fn multicast_group_tag(
+        context: &Arc<Switch>,
+        group_ip: IpAddr,
+    ) -> Result<String, HttpError> {
+        mcast::api::group_tag(context, group_ip).map_err(HttpError::from)
     }
 
     async fn multicast_reset(
@@ -2047,7 +2035,7 @@ impl DpdApi for DpdApiImpl {
         let ip = path.into_inner().group_ip;
 
         // Get the multicast group
-        mcast::get_group(switch, ip)
+        mcast::api::get_group(switch, ip)
             .map(HttpResponseOk)
             .map_err(HttpError::from)
     }
@@ -2062,7 +2050,7 @@ impl DpdApi for DpdApiImpl {
         let admin_scoped = path.into_inner().group_ip;
         let tag = query.into_inner().tag;
 
-        mcast::modify_group_internal(
+        mcast::api::modify_group_underlay(
             switch,
             admin_scoped,
             tag.as_ref(),
@@ -2072,45 +2060,6 @@ impl DpdApi for DpdApiImpl {
         .map_err(HttpError::from)
     }
 
-    async fn multicast_group_update_underlay_v1(
-        rqctx: RequestContext<Arc<Switch>>,
-        path: Path<v1::mcast::MulticastUnderlayGroupIpParam>,
-        group: TypedBody<v1::mcast::MulticastGroupUpdateUnderlayEntry>,
-    ) -> Result<
-        HttpResponseOk<v1::mcast::MulticastGroupUnderlayResponse>,
-        HttpError,
-    > {
-        let switch: &Switch = rqctx.context();
-        let admin_scoped = path.into_inner().group_ip;
-        let underlay =
-            UnderlayMulticastIpv6::try_from(admin_scoped).map_err(|e| {
-                HttpError::for_bad_request(
-                    None,
-                    format!("invalid group_ip: {e}"),
-                )
-            })?;
-        let mut entry = group.into_inner();
-
-        let tag = match entry.tag.take() {
-            Some(t) => t,
-            None => {
-                mcast::get_group_internal(switch, underlay)
-                    .map_err(HttpError::from)?
-                    .tag
-            }
-        };
-
-        let v8_entry =
-            v8::mcast::MulticastGroupUpdateUnderlayEntry::from(entry);
-        mcast::modify_group_internal(switch, underlay, &tag, v8_entry.into())
-            .map(|resp| {
-                let v8_resp =
-                    v8::mcast::MulticastGroupUnderlayResponse::from(resp);
-                HttpResponseOk(v8_resp.into())
-            })
-            .map_err(HttpError::from)
-    }
-
     async fn multicast_group_get_underlay(
         rqctx: RequestContext<Arc<Switch>>,
         path: Path<MulticastUnderlayGroupIpParam>,
@@ -2118,90 +2067,24 @@ impl DpdApi for DpdApiImpl {
         let switch: &Switch = rqctx.context();
         let underlay = path.into_inner().group_ip;
 
-        mcast::get_group_internal(switch, underlay)
+        mcast::api::get_group_underlay(switch, underlay)
             .map(HttpResponseOk)
             .map_err(HttpError::from)
     }
 
     async fn multicast_group_update_external(
         rqctx: RequestContext<Arc<Switch>>,
-        path: Path<MulticastGroupIpParam>,
+        path: Path<MulticastExternalGroupIpParam>,
         query: Query<MulticastGroupTagQuery>,
         group: TypedBody<MulticastGroupUpdateExternalEntry>,
     ) -> Result<HttpResponseOk<MulticastGroupExternalResponse>, HttpError> {
         let switch: &Switch = rqctx.context();
         let entry = group.into_inner();
-        let ip = path.into_inner().group_ip;
+        let group_ip = path.into_inner().group_ip;
         let tag = query.into_inner().tag;
 
-        mcast::modify_group_external(switch, ip, tag.as_ref(), entry)
+        mcast::api::modify_group_external(switch, group_ip, tag.as_ref(), entry)
             .map(HttpResponseOk)
-            .map_err(HttpError::from)
-    }
-
-    async fn multicast_group_update_external_v7(
-        rqctx: RequestContext<Arc<Switch>>,
-        path: Path<v1::mcast::MulticastGroupIpParam>,
-        group: TypedBody<v7::mcast::MulticastGroupUpdateExternalEntry>,
-    ) -> Result<
-        HttpResponseCreated<v7::mcast::MulticastGroupExternalResponse>,
-        HttpError,
-    > {
-        let switch: &Switch = rqctx.context();
-        let ip = path.into_inner().group_ip;
-        let mut entry = group.into_inner();
-
-        let tag = match entry.tag.take() {
-            Some(t) => t,
-            None => mcast::get_group(switch, ip)
-                .map_err(HttpError::from)?
-                .tag()
-                .to_string(),
-        };
-
-        let v8_entry =
-            v8::mcast::MulticastGroupUpdateExternalEntry::from(entry);
-        mcast::modify_group_external(switch, ip, &tag, v8_entry.into())
-            .map(|resp| {
-                let v8_resp =
-                    v8::mcast::MulticastGroupExternalResponse::from(resp);
-                HttpResponseCreated(v8_resp.into())
-            })
-            .map_err(HttpError::from)
-    }
-
-    async fn multicast_group_update_external_v1(
-        rqctx: RequestContext<Arc<Switch>>,
-        path: Path<v1::mcast::MulticastGroupIpParam>,
-        group: TypedBody<v1::mcast::MulticastGroupUpdateExternalEntry>,
-    ) -> Result<
-        HttpResponseCreated<v1::mcast::MulticastGroupExternalResponse>,
-        HttpError,
-    > {
-        let switch: &Switch = rqctx.context();
-        let ip = path.into_inner().group_ip;
-        let mut entry = group.into_inner();
-
-        let tag = match entry.tag.take() {
-            Some(t) => t,
-            None => mcast::get_group(switch, ip)
-                .map_err(HttpError::from)?
-                .tag()
-                .to_string(),
-        };
-
-        let v7_entry =
-            v7::mcast::MulticastGroupUpdateExternalEntry::from(entry);
-        let v8_entry =
-            v8::mcast::MulticastGroupUpdateExternalEntry::from(v7_entry);
-        mcast::modify_group_external(switch, ip, &tag, v8_entry.into())
-            .map(|resp| {
-                let v8_resp =
-                    v8::mcast::MulticastGroupExternalResponse::from(resp);
-                let v7_resp =
-                    v7::mcast::MulticastGroupExternalResponse::from(v8_resp);
-                HttpResponseCreated(v7_resp.into())
-            })
             .map_err(HttpError::from)
     }
 
@@ -2229,7 +2112,8 @@ impl DpdApi for DpdApiImpl {
             }
         };
 
-        let entries = mcast::get_range(switch, last_addr, limit, None);
+        let entries = mcast::api::get_range(switch, last_addr, limit, None)
+            .map_err(HttpError::from)?;
 
         Ok(HttpResponseOk(ResultsPage::new(
             entries,
@@ -2249,7 +2133,7 @@ impl DpdApi for DpdApiImpl {
     ) -> Result<HttpResponseOk<ResultsPage<MulticastGroupResponse>>, HttpError>
     {
         let switch: &Switch = rqctx.context();
-        let tag: String = path.into_inner().tag.into();
+        let tag = path.into_inner().tag;
 
         let pag_params = query_params.into_inner();
         let Ok(limit) = usize::try_from(rqctx.page_limit(&pag_params)?.get())
@@ -2266,7 +2150,9 @@ impl DpdApi for DpdApiImpl {
             }
         };
 
-        let entries = mcast::get_range(switch, last_addr, limit, Some(&tag));
+        let entries =
+            mcast::api::get_range(switch, last_addr, limit, Some(&tag))
+                .map_err(HttpError::from)?;
         Ok(HttpResponseOk(ResultsPage::new(
             entries,
             &EmptyScanParams {},
@@ -2281,9 +2167,9 @@ impl DpdApi for DpdApiImpl {
         path: Path<MulticastTagPath>,
     ) -> Result<HttpResponseDeleted, HttpError> {
         let switch: &Switch = rqctx.context();
-        let tag: String = path.into_inner().tag.into();
+        let tag = path.into_inner().tag;
 
-        mcast::reset_tag(switch, &tag)
+        mcast::api::reset_tag(switch, &tag)
             .map(|_| HttpResponseDeleted())
             .map_err(HttpError::from)
     }
@@ -2302,16 +2188,6 @@ impl DpdApi for DpdApiImpl {
              from group creation."
                 .to_string(),
         ))
-    }
-
-    async fn multicast_reset_untagged_v1(
-        rqctx: RequestContext<Arc<Switch>>,
-    ) -> Result<HttpResponseDeleted, HttpError> {
-        let switch: &Switch = rqctx.context();
-
-        mcast::reset_untagged(switch)
-            .map(|_| HttpResponseDeleted())
-            .map_err(HttpError::from)
     }
 
     #[cfg(feature = "tofino_asic")]
