@@ -17,14 +17,15 @@ use common::ports::PortId;
 use common::ports::QsfpPort;
 use dpd_types::link::LinkId;
 use nonempty::NonEmpty;
-use std::{convert, net::IpAddr};
+use std::{convert, net::IpAddr, time::Duration};
 use transceiver_controller::Error as TransceiverError;
 
-/// Suggested `Retry-After` delay (in seconds) for multicast repair.
+/// Suggested/hinted `Retry-After` delay for multicast repair.
 ///
-/// The delay matches ddmd's periodic reconciliation interval. Clients may
-/// choose their own retry timing. Repair runs when a request touches the group.
-const MCAST_REPAIR_RETRY_AFTER_SECS: u64 = 10;
+/// The delay matches ddmd's periodic sweep interval. Clients may choose their
+/// own retry timing. Repair runs when a request touches the group, including
+/// a read or a list.
+const MCAST_REPAIR_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// Result of any operation that can fail with a [`DpdError`].
 pub type DpdResult<T> = Result<T, DpdError>;
@@ -33,7 +34,7 @@ pub type DpdResult<T> = Result<T, DpdError>;
 ///
 /// Returns `initial` when the undo succeeded, and a [`DpdError::Unwind`]
 /// containing the initial error and rollback failures when it did not. The HTTP
-/// mapping keeps the initial error's status and flags the rollback through the
+/// mapping returns a 500 and flags the rollback through the
 /// `ROLLBACK_FAILURE_ERROR_CODE` error code.
 ///
 /// For an existing `Unwind`, this appends the new failure to its unwind list.
@@ -88,6 +89,14 @@ pub enum DpdError {
     Faulted(String),
     #[error("Table {0} is full")]
     TableFull(String),
+    /// The cached count reports that the table is full, but it may be stale
+    /// after a failed deletion or clearing, and re-reading it from the backend
+    /// failed.
+    ///
+    /// Reporting `TableFull` with this error could reject an insertion the
+    /// table has room for. A retry can succeed once the count reads again.
+    #[error("Table {table} entry count unavailable: {source}")]
+    TableCountUnavailable { table: String, source: Box<AsicError> },
     #[error("Invalid route: {0}")]
     InvalidRoute(String),
     #[error("SMF error: {0}")]
@@ -241,6 +250,9 @@ impl convert::From<DpdError> for dropshot::HttpError {
                 external_message: e,
                 headers: None,
             },
+            e @ DpdError::TableCountUnavailable { .. } => {
+                dropshot::HttpError::for_unavail(None, e.to_string())
+            }
             DpdError::InvalidRoute(e) => {
                 dropshot::HttpError::for_bad_request(None, e)
             }
@@ -265,7 +277,7 @@ impl convert::From<DpdError> for dropshot::HttpError {
                 );
                 err.add_header(
                     "retry-after",
-                    MCAST_REPAIR_RETRY_AFTER_SECS.to_string(),
+                    MCAST_REPAIR_RETRY_AFTER.as_secs().to_string(),
                 )
                 .expect("retry-after is a valid header");
                 err
@@ -329,16 +341,16 @@ impl convert::From<DpdError> for dropshot::HttpError {
             e @ DpdError::NotAQsfpPort { .. } => {
                 dropshot::HttpError::for_bad_request(None, format!("{e}"))
             }
-            DpdError::Unwind { initial, unwind } => {
-                let detail = format!(
+            DpdError::Unwind { initial, unwind } => dropshot::HttpError {
+                status_code: dropshot::ErrorStatusCode::INTERNAL_SERVER_ERROR,
+                error_code: Some(ROLLBACK_FAILURE_ERROR_CODE.into()),
+                external_message: "inconsistent internal state".into(),
+                internal_message: format!(
                     "rollback error: initial: {initial}, unwind: {}",
                     display_unwind(&unwind)
-                );
-                let mut err = dropshot::HttpError::from(*initial);
-                err.error_code = Some(ROLLBACK_FAILURE_ERROR_CODE.into());
-                err.internal_message = detail;
-                err
-            }
+                ),
+                headers: None,
+            },
             e @ DpdError::NoTransceiverController => {
                 dropshot::HttpError::for_unavail(None, format!("{e}"))
             }
@@ -394,8 +406,8 @@ impl convert::From<common::network::VlanError> for DpdError {
     }
 }
 
-impl convert::From<dpd_types::mcast::UnderlayMulticastError> for DpdError {
-    fn from(err: dpd_types::mcast::UnderlayMulticastError) -> Self {
+impl convert::From<dpd_types::mcast::Error> for DpdError {
+    fn from(err: dpd_types::mcast::Error) -> Self {
         DpdError::Invalid(err.to_string())
     }
 }

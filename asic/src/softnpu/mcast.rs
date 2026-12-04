@@ -29,9 +29,10 @@ const PORT_BITMAP_WIDTH: u16 = u128::BITS as u16;
 
 /// Multicast group membership, defined as a port bitmap per group.
 ///
-/// SoftNPU has no replication engine to inherently support group membership,
-/// so we track it here instead. The bitmaps get resolved when dpd writes a
-/// replication entry, and dpd rewrites that entry after each membership change.
+/// SoftNPU has no replication engine to inherently support group membership.
+/// We track it here instead. `mcast_replication_add` reads these bitmaps when
+/// dpd writes a replication entry, and dpd rewrites entries after each
+/// membership change.
 #[derive(Default)]
 pub struct McGroupData {
     groups: HashMap<u16, u128>,
@@ -47,20 +48,15 @@ impl McGroupData {
         self.groups.keys().copied().collect()
     }
 
-    /// Build a 128-bit port bitmap for a group. Bit N is set if port N
+    /// Return the 128-bit port bitmap for a group. Bit N is set if port N
     /// is a member.
-    ///
-    /// Returns zero for unknown groups.
-    pub fn port_bitmap(&self, group_id: u16) -> u128 {
-        self.groups.get(&group_id).copied().unwrap_or(0)
+    pub fn port_bitmap(&self, group_id: u16) -> AsicResult<u128> {
+        self.groups.get(&group_id).copied().ok_or_else(|| no_group(group_id))
     }
 
     /// Get the number of ports in a multicast domain.
     pub fn domain_port_count(&self, group_id: u16) -> AsicResult<usize> {
-        self.groups
-            .get(&group_id)
-            .map(|ports| ports.count_ones() as usize)
-            .ok_or_else(|| no_group(group_id))
+        self.domain_port_list(group_id).map(|ports| ports.len())
     }
 
     /// List the ports in a multicast domain (in ascending order).
@@ -78,11 +74,9 @@ impl McGroupData {
         &mut self,
         group_id: u16,
         port: u16,
-        _rid: u16,
-        _level1_excl_id: u16,
     ) -> AsicResult<()> {
         if port >= PORT_BITMAP_WIDTH {
-            return Err(AsicError::InvalidArg(format!(
+            return Err(AsicError::AsicUnsupported(format!(
                 "port {port} exceeds softnpu 128-port bitmap limit"
             )));
         }
@@ -141,7 +135,10 @@ impl McGroupData {
         self.groups.len()
     }
 
-    /// Validate that the current group count does not exceed the limit.
+    /// Check that the current group count does not exceed `max_nodes`.
+    ///
+    /// Each group counts as one node for this check. The limit isn't stored
+    /// or enforced by `domain_create`.
     pub fn set_max_nodes(&self, max_nodes: u32) -> AsicResult<()> {
         let total = self.domains_count();
         if total > usize::try_from(max_nodes).unwrap_or(usize::MAX) {
@@ -164,8 +161,8 @@ mod tests {
 
         // Create group, add ports.
         group_data.domain_create(100).unwrap();
-        group_data.domain_port_add(100, 1, 0, 0).unwrap();
-        group_data.domain_port_add(100, 5, 0, 0).unwrap();
+        group_data.domain_port_add(100, 1).unwrap();
+        group_data.domain_port_add(100, 5).unwrap();
 
         assert_eq!(group_data.domain_port_count(100).unwrap(), 2);
         assert_eq!(group_data.domain_port_list(100).unwrap(), vec![1, 5]);
@@ -195,9 +192,9 @@ mod tests {
     fn duplicate_port_rejected() {
         let mut group_data = McGroupData::default();
         group_data.domain_create(1).unwrap();
-        group_data.domain_port_add(1, 5, 0, 0).unwrap();
+        group_data.domain_port_add(1, 5).unwrap();
         assert!(matches!(
-            group_data.domain_port_add(1, 5, 0, 0),
+            group_data.domain_port_add(1, 5),
             Err(AsicError::Exists(_))
         ));
     }
@@ -216,7 +213,7 @@ mod tests {
     fn operations_on_missing_group_rejected() {
         let mut group_data = McGroupData::default();
         assert!(matches!(
-            group_data.domain_port_add(404, 1, 0, 0),
+            group_data.domain_port_add(404, 1),
             Err(AsicError::Missing(_))
         ));
         assert!(matches!(
@@ -238,33 +235,39 @@ mod tests {
     }
 
     #[test]
-    fn port_bitmap_zero_for_empty_or_unknown_group() {
+    fn port_bitmap_empty_and_unknown_group() {
         let mut group_data = McGroupData::default();
         group_data.domain_create(1).unwrap();
-        assert_eq!(group_data.port_bitmap(1), 0);
-        assert_eq!(group_data.port_bitmap(999), 0);
+        assert_eq!(group_data.port_bitmap(1).unwrap(), 0);
+        assert!(matches!(
+            group_data.port_bitmap(999),
+            Err(AsicError::Missing(_))
+        ));
     }
 
     #[test]
     fn port_bitmap_tracks_membership() {
         let mut group_data = McGroupData::default();
         group_data.domain_create(1).unwrap();
-        group_data.domain_port_add(1, 0, 0, 0).unwrap();
-        group_data.domain_port_add(1, 3, 0, 0).unwrap();
-        group_data.domain_port_add(1, 7, 0, 0).unwrap();
-        assert_eq!(group_data.port_bitmap(1), (1 << 0) | (1 << 3) | (1 << 7));
+        group_data.domain_port_add(1, 0).unwrap();
+        group_data.domain_port_add(1, 3).unwrap();
+        group_data.domain_port_add(1, 7).unwrap();
+        assert_eq!(
+            group_data.port_bitmap(1).unwrap(),
+            (1 << 0) | (1 << 3) | (1 << 7)
+        );
 
         group_data.domain_port_remove(1, 0).unwrap();
-        assert_eq!(group_data.port_bitmap(1), (1 << 3) | (1 << 7));
+        assert_eq!(group_data.port_bitmap(1).unwrap(), (1 << 3) | (1 << 7));
     }
 
     #[test]
     fn port_bitmap_high_port() {
         let mut group_data = McGroupData::default();
         group_data.domain_create(1).unwrap();
-        group_data.domain_port_add(1, 127, 0, 0).unwrap();
+        group_data.domain_port_add(1, 127).unwrap();
 
-        let bm = group_data.port_bitmap(1);
+        let bm = group_data.port_bitmap(1).unwrap();
         assert_eq!(bm & (1u128 << 127), 1u128 << 127);
     }
 
@@ -273,8 +276,8 @@ mod tests {
         let mut group_data = McGroupData::default();
         group_data.domain_create(1).unwrap();
         assert!(group_data.domain_port_list(1).unwrap().is_empty());
-        group_data.domain_port_add(1, 127, 0, 0).unwrap();
-        group_data.domain_port_add(1, 0, 0, 0).unwrap();
+        group_data.domain_port_add(1, 127).unwrap();
+        group_data.domain_port_add(1, 0).unwrap();
         assert_eq!(group_data.domain_port_list(1).unwrap(), vec![0, 127]);
     }
 
@@ -284,8 +287,8 @@ mod tests {
         group_data.domain_create(1).unwrap();
         // Port 128 is out of range for a 128-bit bitmap.
         assert!(matches!(
-            group_data.domain_port_add(1, 128, 0, 0),
-            Err(AsicError::InvalidArg(_))
+            group_data.domain_port_add(1, 128),
+            Err(AsicError::AsicUnsupported(_))
         ));
     }
 

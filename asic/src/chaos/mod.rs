@@ -179,6 +179,7 @@ pub enum McOp {
     McGroupDestroy,
     McGroupsCount,
     McSetMaxNodes,
+    McDestroyDetached,
 }
 
 impl fmt::Display for McOp {
@@ -192,6 +193,7 @@ impl fmt::Display for McOp {
             Self::McGroupDestroy => "mc_group_destroy",
             Self::McGroupsCount => "mc_groups_count",
             Self::McSetMaxNodes => "mc_set_max_nodes",
+            Self::McDestroyDetached => "mc_destroy_detached",
         })
     }
 }
@@ -202,6 +204,13 @@ pub enum TableOp {
     EntryUpdate,
     EntryDel,
     EntryList,
+    /// Remove the entry, then fail. The SDE can report an error for a delete
+    /// that already took effect, and rollback has to restore that entry.
+    EntryDelAfterRemove,
+    /// Fail the entry-count read that dpd uses to resync its cached count.
+    Occupancy,
+    /// Clear the table, then fail, like `EntryDelAfterRemove` for clearings.
+    ClearAfterRemove,
 }
 
 impl fmt::Display for TableOp {
@@ -211,6 +220,9 @@ impl fmt::Display for TableOp {
             Self::EntryUpdate => "table_entry_update",
             Self::EntryDel => "table_entry_del",
             Self::EntryList => "table_entry_list",
+            Self::EntryDelAfterRemove => "table_entry_del_after_remove",
+            Self::Occupancy => "table_occupancy",
+            Self::ClearAfterRemove => "table_clear_after_remove",
         })
     }
 }
@@ -227,7 +239,11 @@ pub struct AsicMulticastConfig {
     #[serde(default)]
     pub mc_port_list: Chaos,
     #[serde(default)]
+    pub mc_destroy_detached: Chaos,
+    #[serde(default)]
     pub faults: BTreeMap<McOp, CallRange>,
+    #[serde(default)]
+    pub unsupported: BTreeSet<McOp>,
 }
 
 impl AsicMulticastConfig {
@@ -241,6 +257,7 @@ impl AsicMulticastConfig {
             McOp::McGroupDestroy => &self.mc_group_destroy,
             McOp::McGroupsCount => &self.mc_groups_count,
             McOp::McSetMaxNodes => &self.mc_set_max_nodes,
+            McOp::McDestroyDetached => &self.mc_destroy_detached,
         }
     }
 }
@@ -315,7 +332,9 @@ impl AsicConfig {
                 mc_groups_count: Chaos::new(v),
                 mc_set_max_nodes: Chaos::new(v),
                 mc_port_list: Chaos::new(v),
+                mc_destroy_detached: Chaos::new(v),
                 faults: BTreeMap::new(),
+                unsupported: BTreeSet::new(),
             },
         }
     }
@@ -371,6 +390,7 @@ impl AsicConfig {
                 mc_group_create: Chaos::new(v),
                 mc_group_destroy: Chaos::new(v),
                 mc_set_max_nodes: Chaos::new(v),
+                mc_destroy_detached: Chaos::new(v),
                 ..Default::default()
             },
             ..Default::default()
@@ -540,6 +560,12 @@ impl AsicMulticastOps for Handle {
             Some(_) => Ok(()),
             None => Err(missing_mc_group(group_id)),
         }
+    }
+
+    fn mc_destroy_detached(&self, group_id: u16) -> AsicResult<()> {
+        self.check_mc_fault(McOp::McDestroyDetached)?;
+        let groups = self.mc_groups.lock().unwrap();
+        get_mc_group(&groups, group_id).map(|_| ())
     }
 
     fn mc_groups_count(&self) -> AsicResult<usize> {

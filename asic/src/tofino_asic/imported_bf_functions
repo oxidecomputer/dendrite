@@ -68,6 +68,7 @@ bf_rt_key_field_get_value
 
 bf_rt_session_create
 bf_rt_table_size_get
+bf_rt_table_usage_get
 bf_rt_table_entry_add
 bf_rt_table_entry_mod
 bf_rt_table_entry_del

@@ -161,6 +161,10 @@ impl AsicMulticastOps for Handle {
         self.mc_data.lock().unwrap().domain_port_list(group_id)
     }
 
+    fn mc_destroy_detached(&self, _group_id: u16) -> AsicResult<()> {
+        Ok(())
+    }
+
     fn mc_port_add(
         &self,
         group_id: u16,
@@ -168,22 +172,23 @@ impl AsicMulticastOps for Handle {
         rid: u16,
         level1_excl_id: u16,
     ) -> AsicResult<()> {
-        slog::info!(
+        slog::debug!(
             self.log,
-            "adding port {port} to multicast group {group_id}"
+            "adding port to multicast group";
+            "port" => port,
+            "group_id" => group_id,
+            "rid" => rid,
+            "level1_excl_id" => level1_excl_id,
         );
-        self.mc_data.lock().unwrap().domain_port_add(
-            group_id,
-            port,
-            rid,
-            level1_excl_id,
-        )
+        self.mc_data.lock().unwrap().domain_port_add(group_id, port)
     }
 
     fn mc_port_remove(&self, group_id: u16, port: u16) -> AsicResult<()> {
-        slog::info!(
+        slog::debug!(
             self.log,
-            "removing port {port} from multicast group {group_id}"
+            "removing port from multicast group";
+            "port" => port,
+            "group_id" => group_id,
         );
         self.mc_data.lock().unwrap().domain_port_remove(group_id, port)
     }
@@ -233,6 +238,11 @@ impl AsicOps for Handle {
     }
 
     fn port_to_asic_id(&self, port_hdl: PortHdl) -> AsicResult<u16> {
+        if port_hdl.channel != 0 {
+            return Err(AsicError::InvalidArg(
+                "softnpu only supports lane 0".into(),
+            ));
+        }
         Ok(match port_hdl.connector {
             Connector::CPU => CPU_PORT,
             Connector::QSFP(n) => n as u16,

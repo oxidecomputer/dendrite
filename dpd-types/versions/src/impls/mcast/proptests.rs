@@ -16,14 +16,17 @@ use test_strategy::{Arbitrary, proptest};
 
 use crate::impls::test_util::{json_round_trip, outcome, shrink_fully};
 use crate::latest::mcast::{
-    EmbeddedIpv4, ExactSource, ExternalMulticastIp, ExternalMulticastIpError,
-    InvalidEmbeddedRp, InvalidMulticastSource, MAX_TAG_LENGTH,
+    EmbeddedIpv4, ExactSource, InvalidMulticastSource, MAX_TAG_LENGTH,
     MulticastSourceError, MulticastTag, UnderlayMulticastIpv6, UnicastAddrV4,
     UnicastAddrV6, is_ssm_address,
 };
 use crate::testing::{
     ipv4_asm_group_strategy, ipv4_ssm_group_strategy, ipv6_asm_group_strategy,
     ipv6_ssm_group_strategy, usable_scope_strategy,
+};
+use crate::v15::mcast::{
+    ExternalMulticastIp, ExternalMulticastIpError, ExternalMulticastIpFamily,
+    ExternalMulticastIpv4, ExternalMulticastIpv6, InvalidEmbeddedRp,
 };
 
 /// Spec for SSM classification per RFC 4607 §1, RFC 7371 §4.1.2, and
@@ -465,9 +468,10 @@ fn prop_underlay_matches_spec(
     );
 }
 
-/// Property: `ExternalMulticastIp::new` and `spec_group_v4` provide the same
-/// outcome, including the error variant, and deserialization round-trips to
-/// the constructed value
+/// Property: `ExternalMulticastIp::new`, `ExternalMulticastIpv4::new`, and
+/// `spec_group_v4` provide the same outcome, including for error variants;
+/// `family()` on the result is the `V4` variant holding that same address,
+/// and deserialization of either type round-trips to the constructed value
 #[proptest]
 fn prop_group_v4_matches_spec(
     #[strategy(group_v4_candidate_strategy())]
@@ -475,29 +479,58 @@ fn prop_group_v4_matches_spec(
     addr: Ipv4Addr,
 ) {
     let got = ExternalMulticastIp::new(IpAddr::V4(addr));
+    let ip_family = ExternalMulticastIpv4::new(addr);
     let want = spec_group_v4(addr);
     prop_assert_eq!(outcome(&got), outcome(&want), "{}", addr);
+    prop_assert_eq!(outcome(&ip_family), outcome(&want), "{}", addr);
+    prop_assert_eq!(
+        got.as_ref().ok().map(ExternalMulticastIp::family),
+        ip_family.as_ref().ok().copied().map(ExternalMulticastIpFamily::V4),
+        "{}",
+        addr
+    );
     prop_assert_eq!(
         json_round_trip(&IpAddr::V4(addr), ExternalMulticastIp::ip)?,
         got.as_ref().ok().map(ExternalMulticastIp::ip),
         "{}: deserialization disagrees with construction",
         addr
     );
+    prop_assert_eq!(
+        json_round_trip(&addr, ExternalMulticastIpv4::ip)?,
+        ip_family.as_ref().ok().map(ExternalMulticastIpv4::ip),
+        "{}: deserialization disagrees with construction",
+        addr
+    );
 }
 
-/// Property: `ExternalMulticastIp::new` and `spec_group_v6` provide the same
-/// outcome, including the error variant, and deserialization round-trips to
-/// the constructed value
+/// Property: `ExternalMulticastIp::new`, `ExternalMulticastIpv6::new`, and
+/// `spec_group_v6` provide the same outcome, including for the error variants;
+/// `family()` on the result is the `V6` variant holding that same address,
+/// and deserialization of either type round-trips to the constructed value
 #[proptest]
 fn prop_group_v6_matches_spec(
     #[strategy(group_v6_candidate_strategy())] addr: Ipv6Addr,
 ) {
     let got = ExternalMulticastIp::new(IpAddr::V6(addr));
+    let ip_family = ExternalMulticastIpv6::new(addr);
     let want = spec_group_v6(addr);
     prop_assert_eq!(outcome(&got), outcome(&want), "{}", addr);
+    prop_assert_eq!(outcome(&ip_family), outcome(&want), "{}", addr);
+    prop_assert_eq!(
+        got.as_ref().ok().map(ExternalMulticastIp::family),
+        ip_family.as_ref().ok().copied().map(ExternalMulticastIpFamily::V6),
+        "{}",
+        addr
+    );
     prop_assert_eq!(
         json_round_trip(&IpAddr::V6(addr), ExternalMulticastIp::ip)?,
         got.as_ref().ok().map(ExternalMulticastIp::ip),
+        "{}: deserialization disagrees with construction",
+        addr
+    );
+    prop_assert_eq!(
+        json_round_trip(&addr, ExternalMulticastIpv6::ip)?,
+        ip_family.as_ref().ok().map(ExternalMulticastIpv6::ip),
         "{}: deserialization disagrees with construction",
         addr
     );

@@ -5,6 +5,7 @@
 // Copyright 2026 Oxide Computer Company
 
 use std::convert::TryFrom;
+use std::fmt;
 use std::hash::Hash;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -36,7 +37,7 @@ pub mod uplink;
 pub struct TableUsage {
     /// Maximum number of entries in the table
     pub size: u32,
-    /// Current number of entries in the table
+    /// Cached entry count used to check table capacity before an insert.
     pub occupancy: u32,
     /// Total number of entries inserted over time
     pub inserts: u64,
@@ -79,6 +80,10 @@ pub struct Table {
     pub usage: TableUsage,
     /// asic-specific data
     asic_data: asic::Table,
+    /// Set if we fail to read the count after a delete or clear error. The
+    /// next insert retries the read. If the table looks full and the read
+    /// fails again, the insert reports `TableCountUnavailable`.
+    occupancy_stale: bool,
 }
 
 impl Table {
@@ -89,7 +94,12 @@ impl Table {
     {
         let asic_data = asic::Table::new(hdl, type_)?;
         let size = asic_data.size();
-        Ok(Table { type_, usage: TableUsage::new(size as u32), asic_data })
+        Ok(Table {
+            type_,
+            usage: TableUsage::new(size as u32),
+            asic_data,
+            occupancy_stale: false,
+        })
     }
 
     /// Returns the number of entries the table can hold
@@ -99,10 +109,32 @@ impl Table {
 
     /// Clear all entries from the table in a single operation
     pub fn clear(&mut self, hdl: &asic::Handle) -> DpdResult<()> {
-        self.asic_data
-            .clear(hdl)
-            .map_err(|e| e.into())
-            .map(|()| self.usage.occupancy = 0)
+        if let Err(e) = self.asic_data.clear(hdl) {
+            let _ = self.refresh_occupancy(hdl);
+            return Err(e.into());
+        }
+        self.usage.occupancy = 0;
+        self.occupancy_stale = false;
+        Ok(())
+    }
+
+    /// Refresh the cached count from the backend, if supported.
+    ///
+    /// dpd only decrements the count on a successful delete. If a delete
+    /// from a full table frees a slot and returns an error, the stale count
+    /// would block the rollback insert. A failed read marks the count
+    /// stale for the next insert.
+    fn refresh_occupancy(&mut self, hdl: &asic::Handle) -> aal::AsicResult<()> {
+        match self.asic_data.occupancy(hdl) {
+            Ok(count) => self.usage.occupancy = count,
+            Err(aal::AsicError::OperationUnsupported) => (),
+            Err(e) => {
+                self.occupancy_stale = true;
+                return Err(e);
+            }
+        }
+        self.occupancy_stale = false;
+        Ok(())
     }
 
     /// Add an entry to the table.  Attempting to add an entry that already
@@ -117,7 +149,16 @@ impl Table {
         M: MatchParse + Hash,
         A: ActionParse,
     {
-        if self.usage.occupancy == self.usage.size {
+        let refresh = if self.occupancy_stale {
+            self.refresh_occupancy(hdl)
+        } else {
+            Ok(())
+        };
+        if self.usage.occupancy >= self.usage.size {
+            refresh.map_err(|source| DpdError::TableCountUnavailable {
+                table: self.type_.to_string(),
+                source: Box::new(source),
+            })?;
             self.usage.exhaustion += 1;
             Err(DpdError::TableFull(self.type_.to_string()))
         } else {
@@ -162,16 +203,20 @@ impl Table {
     where
         M: MatchParse + Hash,
     {
-        self.asic_data
-            .entry_del(hdl, key)
-            .map_err(|e| {
-                self.usage.delete_misses += 1;
-                e.into()
-            })
-            .map(|()| {
+        match self.asic_data.entry_del(hdl, key) {
+            Ok(()) => {
                 self.usage.occupancy = self.usage.occupancy.saturating_sub(1);
                 self.usage.deletes += 1;
-            })
+                Ok(())
+            }
+            Err(e) => {
+                self.usage.delete_misses += 1;
+                if !matches!(e, aal::AsicError::Missing(_)) {
+                    let _ = self.refresh_occupancy(hdl);
+                }
+                Err(e.into())
+            }
+        }
     }
 
     /// Ask the ASIC-level code to fetch the table contents from the ASIC's
@@ -202,6 +247,32 @@ impl Table {
     {
         self.asic_data.get_counters::<M>(hdl, force_sync).map_err(|e| e.into())
     }
+}
+
+/// Delete every entry in `table` whose key satisfies the `matches` check.
+///
+/// Collect the matching keys before clearing entries. The table lock is
+/// released before the calls to `table_entry_clear`.
+fn clear_entries_where<M, A>(
+    s: &Switch,
+    table: TableType,
+    matches: impl Fn(&M) -> bool,
+) -> DpdResult<()>
+where
+    M: MatchParse + Hash + fmt::Display,
+    A: ActionParse,
+{
+    let keys: Vec<M> = s
+        .table_get(table)?
+        .get_entries::<M, A>(&s.asic_hdl, false)?
+        .into_iter()
+        .filter_map(|(key, _)| matches(&key).then_some(key))
+        .collect();
+
+    keys.iter().try_for_each(|key| {
+        debug!(s.log, "clear {table} entry {key}");
+        s.table_entry_clear(table, key)
+    })
 }
 
 pub fn list(switch: &Switch) -> Vec<String> {
@@ -386,4 +457,186 @@ pub fn init(switch: &mut Switch) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "chaos"))]
+mod chaos_tests {
+    use std::net::Ipv4Addr;
+
+    use aal_macros::{ActionParse, MatchParse};
+    use asic::chaos::{CallRange, TableOp};
+    use common::network::MacAddr;
+
+    use super::*;
+    use crate::config::Config;
+
+    const TABLE: TableType = TableType::ArpIpv4;
+
+    #[derive(MatchParse, Hash)]
+    struct MatchKey {
+        #[match_xlate(name = "nexthop_ipv4")]
+        ip: Ipv4Addr,
+    }
+
+    #[derive(ActionParse)]
+    enum Action {
+        #[action_xlate(name = "rewrite")]
+        Rewrite { dst_mac: MacAddr },
+    }
+
+    fn key(last_octet: u8) -> MatchKey {
+        MatchKey { ip: Ipv4Addr::new(192, 0, 2, last_octet) }
+    }
+
+    fn rewrite(last_octet: u8) -> Action {
+        Action::Rewrite { dst_mac: MacAddr::new(0x02, 0, 0, 0, 0, last_octet) }
+    }
+
+    fn table_switch() -> Switch {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let mut switch =
+            Switch::new(log, "sidecar", Config::default()).unwrap();
+        switch.table_add(TABLE).unwrap();
+        switch
+    }
+
+    fn backend_count(switch: &Switch) -> usize {
+        switch
+            .table_get(TABLE)
+            .unwrap()
+            .get_entries::<MatchKey, Action>(&switch.asic_hdl, false)
+            .unwrap()
+            .len()
+    }
+
+    fn is_synthetic(err: &aal::AsicError, op: TableOp) -> bool {
+        matches!(err, aal::AsicError::Synthetic(msg) if *msg == op.to_string())
+    }
+
+    fn is_count_unavailable(err: &DpdError) -> bool {
+        matches!(
+            err,
+            DpdError::TableCountUnavailable { table, source }
+                if *table == TABLE.to_string()
+                    && is_synthetic(source, TableOp::Occupancy)
+        )
+    }
+
+    fn full_table_with_stale_count() -> Switch {
+        let switch = table_switch();
+        for n in [1, 2] {
+            switch.table_entry_set(TABLE, &key(n), &rewrite(n)).unwrap();
+        }
+        {
+            let mut table = switch.table_get(TABLE).unwrap();
+            assert_eq!(table.usage.occupancy, 2);
+            table.usage.size = table.usage.occupancy;
+        }
+
+        switch.asic_hdl.inject_table_faults(
+            TABLE,
+            TableOp::EntryDelAfterRemove,
+            CallRange::nth(1),
+        );
+        switch.asic_hdl.inject_table_faults(
+            TABLE,
+            TableOp::Occupancy,
+            CallRange::starting_at(1),
+        );
+
+        let err = switch.table_entry_del(TABLE, &key(1)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DpdError::Switch(e)
+                    if is_synthetic(e, TableOp::EntryDelAfterRemove)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(backend_count(&switch), 1);
+
+        let table = switch.table_get(TABLE).unwrap();
+        assert!(table.occupancy_stale);
+        assert_eq!(table.usage.occupancy, table.usage.size);
+        drop(table);
+
+        switch
+    }
+
+    #[test]
+    fn test_stale_count_set_updates_existing_key() {
+        let switch = full_table_with_stale_count();
+
+        switch.table_entry_set(TABLE, &key(2), &rewrite(3)).unwrap();
+
+        let table = switch.table_get(TABLE).unwrap();
+        assert_eq!(table.usage.updates, 1);
+        assert_eq!(table.usage.exhaustion, 0);
+        assert!(table.occupancy_stale);
+    }
+
+    #[test]
+    fn test_stale_count_missing_key_reports_count_error() {
+        let switch = full_table_with_stale_count();
+
+        let err =
+            switch.table_entry_set(TABLE, &key(1), &rewrite(1)).unwrap_err();
+        assert!(is_count_unavailable(&err), "{err:?}");
+
+        let err =
+            switch.table_entry_add(TABLE, &key(1), &rewrite(1)).unwrap_err();
+        assert!(is_count_unavailable(&err), "{err:?}");
+
+        let table = switch.table_get(TABLE).unwrap();
+        assert_eq!(table.usage.exhaustion, 0);
+        assert!(table.occupancy_stale);
+        drop(table);
+        assert_eq!(backend_count(&switch), 1);
+    }
+
+    #[test]
+    fn test_stale_count_recovers_on_next_add() {
+        let switch = full_table_with_stale_count();
+
+        switch.asic_hdl.clear_table_faults(TABLE, TableOp::Occupancy);
+        switch.table_entry_set(TABLE, &key(1), &rewrite(1)).unwrap();
+
+        let table = switch.table_get(TABLE).unwrap();
+        assert!(!table.occupancy_stale);
+        assert_eq!(table.usage.occupancy, 2);
+        assert_eq!(table.usage.inserts, 3);
+        assert_eq!(table.usage.exhaustion, 0);
+        drop(table);
+        assert_eq!(backend_count(&switch), 2);
+    }
+
+    #[test]
+    fn test_clear_error_refreshes_count() {
+        let switch = table_switch();
+        for n in [1, 2] {
+            switch.table_entry_set(TABLE, &key(n), &rewrite(n)).unwrap();
+        }
+        assert_eq!(switch.table_get(TABLE).unwrap().usage.occupancy, 2);
+
+        switch.asic_hdl.inject_table_faults(
+            TABLE,
+            TableOp::ClearAfterRemove,
+            CallRange::nth(1),
+        );
+
+        let err = switch.table_clear(TABLE).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DpdError::Switch(e)
+                    if is_synthetic(e, TableOp::ClearAfterRemove)
+            ),
+            "{err:?}"
+        );
+
+        let occupancy = switch.table_get(TABLE).unwrap().usage.occupancy;
+        assert_eq!(occupancy as usize, backend_count(&switch));
+        assert_eq!(occupancy, 0);
+        assert!(!switch.table_get(TABLE).unwrap().occupancy_stale);
+    }
 }

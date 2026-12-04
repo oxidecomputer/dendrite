@@ -10,9 +10,10 @@ use std::net::Ipv6Addr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::v1;
-use crate::v1::network::{MacAddr, VniError};
+use crate::v1::network::MacAddr;
 use crate::v3;
 
 /// A validated Geneve Virtual Network Identifier.
@@ -41,14 +42,28 @@ use crate::v3;
 #[serde(try_from = "u32", into = "u32")]
 pub struct Vni(#[schemars(range(max = 0xFF_FFFF))] pub(crate) u32);
 
-impl Vni {
-    /// Maximum Geneve VNI value.
-    ///
-    /// Virtual Network Identifiers are constrained to 24-bit values per the
-    /// Geneve specification ([RFC 8926] §3.4).
-    ///
-    /// [RFC 8926]: https://www.rfc-editor.org/rfc/rfc8926.html
-    pub const MAX_VNI: u32 = 0xFF_FFFF;
+/// Error raised while validating a [`Vni`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum VniError {
+    /// The value exceeds the 24-bit Geneve maximum.
+    #[error(
+        "VNI {value} exceeds the maximum 24-bit value {max}",
+        max = Vni::MAX_VNI
+    )]
+    OutOfRange { value: u32 },
+}
+
+/// Error returned when parsing a [`Vni`] from a string.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum VniParseError {
+    /// The string could not be parsed as a `u32`.
+    #[error("Invalid VNI '{0}': {1}")]
+    InvalidInt(String, std::num::ParseIntError),
+    /// The parsed integer was out of range.
+    #[error(transparent)]
+    Value(#[from] VniError),
 }
 
 impl TryFrom<u32> for Vni {

@@ -69,6 +69,10 @@ impl TableOps<StubHandle> for Table {
         self.info.size
     }
 
+    fn occupancy(&self, _hdl: &StubHandle) -> AsicResult<u32> {
+        Err(AsicError::OperationUnsupported)
+    }
+
     fn clear(&self, _hdl: &StubHandle) -> AsicResult<()> {
         Ok(())
     }
