@@ -18,6 +18,6 @@ mkdir -p /var/dendrite
 cd /var/dendrite
 cp ${ROOT}/misc/zlog-cfg zlog-cfg-cur
 
-env LD_LIBRARY_PATH=$SDE/lib:$P4_DIR/lib P4_DIR=$P4_DIR ${ROOT}/bin/dpd run &
+env LD_LIBRARY_PATH=$SDE/lib:$P4_DIR/lib P4_DIR=$P4_DIR ${ROOT}/bin/dpd run-smf &
 
 exit $SMF_EXIT_OK

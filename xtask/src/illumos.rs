@@ -49,7 +49,7 @@ fn collect_misc(dst: &str) -> Result<()> {
             "softnpu_single_sled_config.toml",
         ],
     )?;
-    collect("./dpd/misc", &svc_xml, vec!["dpd.xml", "dpd-softnpu.xml"])?;
+    collect("./dpd/misc", &svc_xml, vec!["dpd.xml"])?;
     collect("./tfportd/misc", &misc_dir, vec!["port_map.csv"])?;
     collect(
         "./tfportd/misc",

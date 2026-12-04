@@ -73,6 +73,7 @@ impl fmt::Display for SidecarRevision {
 impl FromStr for SidecarRevision {
     type Err = Error;
 
+    // TODO::cory: this might need some attention
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "a" | "A" => Ok(SidecarRevision::A),

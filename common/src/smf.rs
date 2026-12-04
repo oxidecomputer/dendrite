@@ -20,7 +20,7 @@ pub enum SmfError {
     MissingValues(String, String),
     #[error("SMF property has multiple values for {0}")]
     MultipleValues(String),
-    #[error("Failure to convert value {0} to String: {1}")]
+    #[error("Failure to convert value {0}: {1}")]
     InvalidConversion(String, String),
     #[error("Failed to parse invalid socket address in SMF config/{0}: {1}")]
     InvalidSocketAddr(String, String),
@@ -28,12 +28,12 @@ pub enum SmfError {
     InvalidUuid(String, String, String),
     #[error("Invalid property in SMF config {0}: {1}")]
     InvalidProperty(String, String),
-    #[error("Failed to create SCF handle: {0}")]
-    FailedToCreateScfHandle(String),
-    #[error("Failed to get SCF snapshot: {0}")]
-    FailedToGetInstance(String),
-    #[error("Failed to get running snapshot: {0}")]
-    FailedToGetRunningSnapshot(String),
+    #[error("Failed to create SCF handle: {0:?}")]
+    FailedToCreateScfHandle(smf::ScfError),
+    #[error("Failed to get SCF snapshot: {0:?}")]
+    FailedToGetInstance(smf::ScfError),
+    #[error("Failed to get running snapshot: {0:?}")]
+    FailedToGetRunningSnapshot(smf::ScfError),
     #[error("SMF is not supported on this platform")]
     NotSupported,
 }

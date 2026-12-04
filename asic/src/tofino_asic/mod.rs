@@ -65,12 +65,6 @@ pub struct AsicConfig {
     pub board_rev: String,
 }
 
-impl Default for AsicConfig {
-    fn default() -> Self {
-        Self { devpath: None, xcvr_iface: None, board_rev: String::from("B") }
-    }
-}
-
 impl AsicMulticastOps for Handle {
     fn mc_domains(&self) -> Vec<u16> {
         mcast::domains(self)

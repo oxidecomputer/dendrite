@@ -10,13 +10,12 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::hash::Hash;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use dpd_types::link::LinkCreate;
 use dpd_types::link::LinkId;
 use dpd_types::oxstats::OximeterMetadata;
@@ -37,7 +36,6 @@ use tokio::time::sleep;
 
 use crate::addr::SyncAddrMap;
 use crate::macaddrs::BaseMac;
-use crate::port_map::SidecarRevision;
 use crate::rpw::WorkflowServer;
 use crate::switch_port::SwitchPorts;
 use aal::{ActionParse, AsicError, MatchParse};
@@ -84,98 +82,15 @@ mod transceivers;
 mod types;
 mod version;
 
-/// dataplane controller for oxide switch
+/// Dataplane controller for the Oxide switch.
 #[derive(Debug, Parser)]
-pub struct Cli {
-    #[command(subcommand)]
-    args: Args,
-}
-
-#[derive(Debug, Subcommand)]
 #[clap(name = "dpd")]
-pub(crate) enum Args {
-    /// Run the Dendrite API server.
-    Run(Box<Opt>),
-}
+enum Cli {
+    /// Run the Dendrite API server with configuration from SMF.
+    RunSmf,
 
-/// dataplane controller for oxide switch
-#[derive(Debug, Default, Parser)]
-#[clap(name = "dpd")]
-pub(crate) struct Opt {
-    /// send log data to the named file rather than stdout
-    #[clap(long)]
-    log_file: Option<String>,
-
-    /// log format
-    ///
-    /// format logs for 'human' or 'json' consumption
-    #[clap(long, short = 'l')]
-    log_format: Option<common::logging::LogFormat>,
-
-    // TODO-correctness: This argument may need to change or go away. The
-    // control plane ultimately will set the addresses for each switch port
-    // independently, but it's not clear whether that makes sense in the SoftNPU
-    // and Intel simulator implementations.
-    /// set the base mac address for the switch
-    #[clap(long)]
-    mac_base: Option<MacAddr>,
-
-    /// file defining the ports to configure at startup
-    #[clap(long)]
-    port_config: Option<String>,
-
-    // TODO-completeness: This will ultimately go away in the product, or be
-    // ignored, as the value will ideally be determined from the FRUID data in
-    // the Sidecar itself.
-    /// Revision of the Sidecar which Dendrite will manage
-    #[cfg_attr(not(feature = "tofino_asic"), allow(dead_code))]
-    #[clap(long)]
-    sidecar_revision: Option<SidecarRevision>,
-
-    /// IP addresses and ports on which to expose the API server
-    #[clap(long)]
-    listen_addresses: Option<Vec<SocketAddr>>,
-
-    /// path to the tofino device
-    #[cfg(feature = "tofino_asic")]
-    #[clap(long)]
-    device_path: Option<String>,
-
-    /// path to the the chaos testing configuration
-    #[cfg(feature = "tofino_stub")]
-    #[clap(long)]
-    chaos_config: Option<String>,
-
-    // NOTE: This should never be set to something other than the default
-    // `sidecar0` in the product.
-    /// IP interface over which to communicate with
-    /// the Hubris transceivers task for controlling
-    /// QSFP modules
-    #[cfg_attr(not(feature = "tofino_asic"), allow(dead_code))]
-    #[clap(long)]
-    transceiver_interface: Option<String>,
-
-    /// Mechanism for controlling SoftNPU emulated switch
-    #[cfg(feature = "softnpu")]
-    #[clap(long)]
-    softnpu_management: Option<asic::softnpu::mgmt::SoftnpuManagement>,
-
-    /// Path to UNIX domain socket to use for communicating with asic
-    #[cfg(feature = "softnpu")]
-    #[clap(long)]
-    uds_path: Option<String>,
-
-    /// Enable RPW services
-    #[clap(long)]
-    enable_rpw: bool,
-
-    /// IP address and port of nexus server
-    #[clap(long)]
-    nexus_address: Option<SocketAddr>,
-
-    /// IP address and port of MGS server.
-    #[structopt(long)]
-    mgs_address: Option<SocketAddr>,
+    /// Run the Dendrite API server with CLI configuration.
+    RunCli(Box<config::Config>),
 }
 
 /// The main context object for running all of `dpd`.
@@ -215,38 +130,6 @@ pub struct Switch {
     pub workflow_server: WorkflowServer,
 }
 
-// The sidecar revision only _exists_ in the ASIC build of Dendrite.
-// However, we're using it to track all the switch ports and contained
-// links. This is an unfortunate side effect of the ways in which the
-// stub / softnpu backends aren't quite emulating the real system.
-#[cfg(feature = "tofino_asic")]
-fn get_sidecar_revision(
-    config: &config::Config,
-) -> anyhow::Result<SidecarRevision> {
-    config
-        .asic_config
-        .board_rev
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid Sidecar revision: {e}"))
-}
-
-#[cfg(feature = "tofino_stub")]
-fn get_sidecar_revision(
-    _config: &config::Config,
-) -> anyhow::Result<SidecarRevision> {
-    Ok(SidecarRevision::B)
-}
-
-#[cfg(feature = "softnpu")]
-fn get_sidecar_revision(
-    config: &config::Config,
-) -> anyhow::Result<SidecarRevision> {
-    Ok(SidecarRevision::Soft {
-        front: config.asic_config.front_ports,
-        rear: config.asic_config.rear_ports,
-    })
-}
-
 impl Switch {
     fn new(
         log: slog::Logger,
@@ -254,7 +137,7 @@ impl Switch {
         config: config::Config,
     ) -> anyhow::Result<Self> {
         let start_time = chrono::Utc::now();
-        let asic_hdl = match asic::Handle::new(&log, &config.asic_config) {
+        let asic_hdl = match asic::Handle::new(&log, &config.asic_config()?) {
             Ok(h) => h,
             Err(AsicError::AsicMissing) => {
                 panic!("Unable to find the network switch ASIC")
@@ -262,16 +145,14 @@ impl Switch {
             Err(e) => panic!("unable to initialize bf: {e:?}"),
         };
 
-        let switch_ports = SwitchPorts::new(get_sidecar_revision(&config)?);
+        let switch_ports = SwitchPorts::new(config.asic_args.rev());
 
         let counters = counters::init(&asic_hdl)
             .context("failed to initialize counters")?;
 
         #[cfg(feature = "tofino_asic")]
-        let transceivers = TransceiverState::new(
-            &log,
-            config.asic_config.xcvr_iface.as_deref(),
-        );
+        let transceivers =
+            TransceiverState::new(&log, config.xcvr_iface.as_deref());
         let route_data = route::init(&log);
         let mac_mgmt = Mutex::new(macaddrs::MacManagement::new(&log));
 
@@ -513,22 +394,19 @@ fn handle_smf_refresh(
         return;
     }
 
-    let mut new_config = config::Config::default();
-    match config::update_from_smf(&mut new_config) {
-        Ok(_) => {
-            // We explicitly keep any learned MAC address -- new SMF
-            // refreshes do not override the prior value for this
-            // property.
-            let mut curr_config = switch.config.lock().unwrap();
-            let mac_base = curr_config.mac_base.or(new_config.mac_base);
-            *curr_config = config::Config { mac_base, ..new_config };
-            info!(switch.log, "refreshed config: {:#?}", curr_config);
-        }
-        Err(e) => {
-            error!(switch.log, "failed to refresh smf: {e:?}");
-            return;
-        }
-    }
+    let Ok(mut new_config) = config::Config::from_smf()
+        .inspect_err(|e| error!(switch.log, "failed to refresh smf: {e:?}"))
+    else {
+        return;
+    };
+
+    // We explicitly keep any learned MAC address -- new SMF
+    // refreshes do not override the prior value for this
+    // property.
+    let mut curr_config = switch.config.lock().unwrap();
+    new_config.mac_base = curr_config.mac_base.or(new_config.mac_base);
+    *curr_config = new_config;
+    info!(switch.log, "refreshed config: {:#?}", curr_config);
 
     // Let the config consumers know that something has changed
     if let Err(e) = smf_tx.send(()) {
@@ -580,7 +458,7 @@ async fn update_switch_identifiers(switch: Arc<Switch>) {
 async fn stub_main(switch: Switch) -> anyhow::Result<()> {
     let maybe_config_file = switch.config.lock().unwrap().port_config.clone();
     if let Some(file) = &maybe_config_file {
-        debug!(switch.log, "reading autoconfigured ports"; "file" => file);
+        debug!(switch.log, "reading autoconfigured ports"; "file" => file.to_string_lossy());
         let config = load_auto_configuration(file).await?;
         ports::auto_config(&switch, config.iter());
     }
@@ -662,7 +540,7 @@ async fn sidecar_main(mut switch: Switch) -> anyhow::Result<()> {
     // the other links.
     let maybe_config_file = switch.config.lock().unwrap().port_config.clone();
     let autoconfig_links = if let Some(config_file) = &maybe_config_file {
-        debug!(switch.log, "reading autoconfigured ports"; "file" => config_file);
+        debug!(switch.log, "reading autoconfigured ports"; "file" => config_file.to_string_lossy());
         Some(load_auto_configuration(config_file).await?)
     } else {
         None
@@ -843,16 +721,26 @@ async fn sidecar_main(mut switch: Switch) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    match cli.args {
-        Args::Run(opt) => oxide_tokio_rt::run(run_dpd(*opt)),
-    }
+    let conf = match cli {
+        Cli::RunCli(mut conf) => {
+            conf.normalize();
+            *conf
+        }
+        Cli::RunSmf => config::Config::from_smf()?,
+    };
+
+    oxide_tokio_rt::run(run_dpd(conf))
 }
 
-async fn run_dpd(opt: Opt) -> anyhow::Result<()> {
-    let config = config::build_config(&opt)?;
-
-    let log =
-        common::logging::init("dpd", &config.log_file, config.log_format)?;
+async fn run_dpd(config: config::Config) -> anyhow::Result<()> {
+    let log = common::logging::init(
+        "dpd",
+        &config
+            .log_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string()),
+        config.log_format,
+    )?;
     info!(
         log, "starting dpd";
         "config" => ?config,
