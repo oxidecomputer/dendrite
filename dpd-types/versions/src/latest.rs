@@ -71,16 +71,10 @@ pub mod mcast {
     pub use crate::v1::mcast::MulticastGroupIdParam;
     pub use crate::v1::mcast::MulticastGroupIpParam;
 
-    pub use crate::v8::mcast::MAX_TAG_LENGTH;
-    pub use crate::v8::mcast::MulticastGroupTagQuery;
-    pub use crate::v8::mcast::MulticastTag;
-    pub use crate::v8::mcast::MulticastTagParseError;
-    pub use crate::v8::mcast::MulticastTagPath;
+    pub use crate::v8::mcast::Error;
     pub use crate::v8::mcast::MulticastUnderlayGroupIpParam;
-    pub use crate::v8::mcast::UNDERLAY_MULTICAST_SUBNET;
     pub use crate::v8::mcast::UnderlayMulticastError;
     pub use crate::v8::mcast::UnderlayMulticastIpv6;
-    pub use crate::v8::mcast::UnderlayMulticastParseError;
 
     pub use crate::v14::mcast::Direction;
     pub use crate::v14::mcast::IpSrc;
@@ -96,6 +90,9 @@ pub mod mcast {
     pub use crate::v15::mcast::ExternalInternalForwardingError;
     pub use crate::v15::mcast::ExternalMulticastIp;
     pub use crate::v15::mcast::ExternalMulticastIpError;
+    pub use crate::v15::mcast::ExternalMulticastIpFamily;
+    pub use crate::v15::mcast::ExternalMulticastIpv4;
+    pub use crate::v15::mcast::ExternalMulticastIpv6;
     pub use crate::v15::mcast::ExternalNatTarget;
     pub use crate::v15::mcast::ExternalNatTargetError;
     pub use crate::v15::mcast::InvalidEmbeddedRp;
@@ -105,9 +102,12 @@ pub mod mcast {
     pub use crate::v15::mcast::MulticastGroupCreateExternalError;
     pub use crate::v15::mcast::MulticastGroupExternalResponse;
     pub use crate::v15::mcast::MulticastGroupResponse;
+    pub use crate::v15::mcast::MulticastGroupTagQuery;
     pub use crate::v15::mcast::MulticastGroupUpdateExternalEntry;
     pub use crate::v15::mcast::MulticastSourceError;
     pub use crate::v15::mcast::MulticastSourceParseError;
+    pub use crate::v15::mcast::MulticastTag;
+    pub use crate::v15::mcast::MulticastTagPath;
     pub use crate::v15::mcast::NonEmptyExactSources;
     pub use crate::v15::mcast::SourceEntry;
     pub use crate::v15::mcast::SourceFilter;
@@ -116,16 +116,19 @@ pub mod mcast {
     pub use crate::v15::mcast::UnicastAddrV4;
     pub use crate::v15::mcast::UnicastAddrV6;
 
-    pub use crate::v15::mcast::is_ssm_address;
-    pub use crate::v15::mcast::validate_external_multicast_ip;
-    pub use crate::v15::mcast::validate_external_multicast_ipv4;
-    pub use crate::v15::mcast::validate_external_multicast_ipv6;
+    pub use crate::impls::mcast::is_ssm_address;
+    pub use crate::impls::mcast::validate_external_multicast_ip;
+    pub use crate::impls::mcast::validate_external_multicast_ipv4;
+    pub use crate::impls::mcast::validate_external_multicast_ipv6;
 
     // The SSM allocation blocks and the admin-local scope prefix are
     // unversioned, since RFC 4607 and RFC 4291 fix them for every API version.
     pub use crate::impls::mcast::IPV4_SSM_SUBNET;
     pub use crate::impls::mcast::IPV6_ADMIN_SCOPED_MULTICAST_PREFIX;
     pub use crate::impls::mcast::IPV6_SSM_SUBNETS;
+    pub use crate::impls::mcast::MAX_TAG_LENGTH;
+    pub use crate::impls::mcast::MulticastTagParseError;
+    pub use crate::impls::mcast::UNDERLAY_MULTICAST_SUBNET;
 }
 
 pub mod misc {
@@ -151,12 +154,12 @@ pub mod nat {
 pub mod network {
     pub use crate::v1::network::MacAddr;
     pub use crate::v1::network::MacError;
-    pub use crate::v1::network::VniError;
-    pub use crate::v1::network::VniParseError;
 
     pub use crate::v15::network::InstanceTarget;
     pub use crate::v15::network::NatTarget;
     pub use crate::v15::network::Vni;
+    pub use crate::v15::network::VniError;
+    pub use crate::v15::network::VniParseError;
 }
 
 pub mod oxstats {

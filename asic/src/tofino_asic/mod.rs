@@ -106,6 +106,10 @@ impl AsicMulticastOps for Handle {
         mcast::domain_destroy(self, group_id)
     }
 
+    fn mc_destroy_detached(&self, group_id: u16) -> AsicResult<()> {
+        mcast::domain_destroy_detached(self, group_id)
+    }
+
     fn mc_group_exists(&self, group_id: u16) -> bool {
         mcast::domain_exists(self, group_id)
     }

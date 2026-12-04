@@ -96,7 +96,12 @@ fn check_parse(
 #[proptest]
 fn prop_vni_new_matches_spec(#[strategy(vni_candidate_strategy())] value: u32) {
     check_new(value, |v| Vni::new(v).map(Vni::as_u32))?;
-    check_new(value, |v| v1::network::Vni::new(v).map(|vni| vni.as_u32()))?;
+    prop_assert_eq!(
+        v1::network::Vni::new(value).map(|vni| vni.as_u32()),
+        spec_vni(value).ok(),
+        "{}",
+        value
+    );
 }
 
 /// Property: `Vni` deserialization round-trips to the constructed value
@@ -112,7 +117,7 @@ fn prop_vni_serde_matches_new(
     );
     prop_assert_eq!(
         json_round_trip(&value, |vni: &v1::network::Vni| vni.as_u32())?,
-        v1::network::Vni::new(value).ok().map(|vni| vni.as_u32()),
+        v1::network::Vni::new(value).map(|vni| vni.as_u32()),
         "{}",
         value
     );
@@ -125,9 +130,12 @@ fn prop_vni_from_str_matches_spec(
     #[strategy(vni_string_strategy())] input: String,
 ) {
     check_parse(&input, |s| s.parse::<Vni>().map(Vni::as_u32))?;
-    check_parse(&input, |s| {
-        s.parse::<v1::network::Vni>().map(|vni| vni.as_u32())
-    })?;
+    prop_assert_eq!(
+        input.parse::<v1::network::Vni>().ok().map(|vni| vni.as_u32()),
+        input.parse::<u32>().ok().filter(|value| *value < VNI_BOUND),
+        "{:?}",
+        input
+    );
 }
 
 /// Property: converting between the v1 and latest `Vni` preserves the value

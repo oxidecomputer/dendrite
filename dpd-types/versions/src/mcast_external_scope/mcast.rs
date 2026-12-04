@@ -23,9 +23,9 @@
 //! An address can be rejected for a variety of reasons: when it cannot name a
 //! group, when a router must not or should not forward it, or when it lies in
 //! Oxide's `ff04::/64` underlay subnet, which belongs to the internal multicast
-//! API. Everything else is game. An IANA allocation window, or a router's
-//! permission to drop based on IP address, does not make this address
-//! invalid at this layer.
+//! API. Any other multicast address is accepted; e.g., an IANA allocation
+//! window or a router's permission to drop based on IP address does not
+//! invalidate an address at this layer.
 //!
 //! IPv6 flags sit above the scope nibble as `|X|R|P|T|` ([RFC 7371] §4.2.1):
 //! T marks a transient address, P a prefix-based one, and R an embedded
@@ -35,24 +35,45 @@
 //! | --- | --- | --- |
 //! | Not multicast | Reject | A group address must be multicast. |
 //! | `224.0.0.0` | Reject | [RFC 1112] §4: never assigned to a group. |
-//! | `224.0.0.1` through `224.0.0.255` | Reject | [RFC 5771] §4: control traffic not forwarded off link. The IANA registry, citing [RFC 1112], notes that routers should not forward it regardless of TTL. IPv4 has no scope field, making this the counterpart to IPv6 link-local scope. |
+//! | `224.0.0.1` through `224.0.0.255` | Reject | [RFC 5771] §4 (1). |
 //! | `232.0.0.0` | Reject | [RFC 4607] §4.3: SSM null address. |
-//! | `232.0.0.1` through `232.0.0.255` | Accept | [RFC 4607] §4.3: reserved for IANA allocation. |
+//! | `232.0.0.1` through `232.0.0.255` | Accept | [RFC 4607] §4.3 (2). |
 //! | `232.0.0.0/8` | SSM | [RFC 4607] §1. |
 //! | IPv6 scope `0` | Reject | [RFC 4291] §2.7: reserved. |
-//! | IPv6 scopes `1` and `2` | Reject | [RFC 4291] §2.7: routers must not forward past interface-local or link-local scope. |
-//! | IPv6 scopes `3` through `f` | Accept | [RFC 4291] §2.7; [RFC 7346]. Scope `f` is treated as global when sent or received. |
-//! | `ff04::/64` | Reject | Oxide underlay subnet. The rest of `ff04::/16` is accepted. |
-//! | `ff0x::` with no flags and an all-zero group ID | Reject | [RFC 4291] §2.7.1: never assigned. |
-//! | Permanent addresses (T=0, P=R=0) | Accept | [RFC 4291] §2.7: a registered meaning is independent of scope, such as `ff0e::101` or `ff05::fb`. |
+//! | IPv6 scopes `1` and `2` | Reject | [RFC 4291] §2.7 (3). |
+//! | IPv6 scopes `3` through `f` | Accept | [RFC 4291] §2.7, [RFC 7346] (4). |
+//! | `ff04::/64` | Reject | Oxide underlay subnet (5). |
+//! | `ff0x::`, no flags, all-zero group ID | Reject | [RFC 4291] §2.7.1 (6). |
+//! | Permanent addresses (T=0, P=R=0) | Accept | [RFC 4291] §2.7 (7). |
 //! | P set without T | Reject | [RFC 7371] §4.1.1. |
-//! | R set without both P and T | Reject | [RFC 3956] §3; [RFC 7371] §4.2.2. |
-//! | R set with a prefix length outside 1 through 64, a zero RP interface ID, or a derived RP in `::/16`, `fe80::/10`, or `ff00::/8` | Reject | [RFC 3956] §4, §6.3. |
-//! | Prefix-based `ff2` and `rsvd` nibbles | Ignored | [RFC 7371] §4.1.1; [RFC 3956] §3: sent as zero, ignored on receipt. |
-//! | `ff3x::/32`, and `ffbx::/32` with X set, with R=0, P=T=1, and a zero prefix length | SSM | [RFC 4607] §1; [RFC 7371] §4.1.2; [RFC 3306] §6. |
+//! | R set without both P and T | Reject | [RFC 3956] §3, [RFC 7371] §4.2.2. |
+//! | R set with an invalid embedded RP | Reject | [RFC 3956] §4, §6.3 (8). |
+//! | Prefix-based `ff2` and `rsvd` nibbles | Ignored | (9). |
+//! | `ff3x:`, `ffbx:` (X set), zero prefix length | SSM | [RFC 4607] §1 (10). |
 //! | `ff3x::4000:0` | Reject | [RFC 4607] §4.3: SSM null address. |
-//! | Other SSM group IDs: below `4000:0`, the IANA window `4000:1` through `7fff:ffff`, and the dynamic range from `8000:0` | Accept | [RFC 3307] §4; [RFC 4607] §1 lets routers drop the invalid low range; [RFC 10028] §3 partitions the dynamic range. |
-//! | Network prefix of an SSM address | Not checked | [RFC 3306] §6 governs the node forming the address. |
+//! | Other SSM group IDs | Accept | [RFC 3307] §4 (11). |
+//! | Network prefix of an SSM address | Not checked | (12). |
+//!
+//! 1. Control traffic not forwarded off link. The IANA registry, citing
+//!    [RFC 1112], notes that routers should not forward it regardless of
+//!    TTL. IPv4 has no scope field, making this the counterpart to IPv6
+//!    link-local scope.
+//! 2. Reserved for IANA allocation.
+//! 3. Routers must not forward past interface-local or link-local scope.
+//! 4. Scope `f` is treated as global when sent or received.
+//! 5. The rest of `ff04::/16` is accepted.
+//! 6. Never assigned.
+//! 7. A registered meaning is independent of scope, such as `ff0e::101` or
+//!    `ff05::fb`.
+//! 8. A prefix length outside 1 through 64, a zero RP interface ID, or a
+//!    derived RP in `::/16`, `fe80::/10`, or `ff00::/8`.
+//! 9. [RFC 7371] §4.1.1; [RFC 3956] §3: sent as zero, ignored on receipt.
+//! 10. With R=0, P=T=1, and a zero prefix length. [RFC 7371] §4.1.2;
+//!     [RFC 3306] §6.
+//! 11. Below `4000:0`, the IANA window `4000:1` through `7fff:ffff`, and the
+//!     dynamic range from `8000:0`. [RFC 4607] §1 lets routers drop the
+//!     invalid low range; [RFC 10028] §3 partitions the dynamic range.
+//! 12. [RFC 3306] §6 governs the node forming the address.
 //!
 //! # Sources and requests
 //!
@@ -63,11 +84,13 @@
 //! - A source's address family must match the group's.
 //! - An SSM group requires at least one exact source and rejects `Any` because
 //!   routers ignore an SSM request without a source ([RFC 4607] §2). An ASM
-//!   group accepts exact sources, `Any` or no source list allows traffic
-//!   from any source.
+//!   group's filter accepts either exact sources or `Any`; on creation, an
+//!   `Any` entry, an empty list, or no list maps to `Any`. An update that
+//!   omits `sources` keeps the current filter.
 //! - The NAT target's internal IP falls within `ff04::/64`, and its inner MAC
 //!   is a multicast MAC.
 //!
+//! [`is_ssm_address`]: crate::latest::mcast::is_ssm_address
 //! [RFC 1112]: https://www.rfc-editor.org/rfc/rfc1112.html
 //! [RFC 3306]: https://www.rfc-editor.org/rfc/rfc3306.html
 //! [RFC 3307]: https://www.rfc-editor.org/rfc/rfc3307.html
@@ -81,16 +104,18 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use oxnet::Ipv6Net;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::impls::mcast::{IPV4_SSM_SUBNET, RequestSources};
+use crate::impls::mcast::{IPV4_SSM_SUBNET, RequestSources, is_ssm_address};
 use crate::v1;
 use crate::v1::mcast::{
     ExternalForwarding, InternalForwarding, MulticastGroupId,
 };
 use crate::v1::network::MacAddr;
-use crate::v8::mcast::{UNDERLAY_MULTICAST_SUBNET, UnderlayMulticastIpv6};
+use crate::v8;
+use crate::v8::mcast::UnderlayMulticastIpv6;
 use crate::v14;
 use crate::v14::mcast::{IpSrc, MulticastGroupUnderlayResponse};
 
@@ -108,7 +133,7 @@ use super::network::{NatTarget, Vni};
 /// Requests are rejected if the address is not multicast, uses a reserved,
 /// interface-local, or link-local IPv6 scope, falls within the IPv4 local
 /// network control block (`224.0.0.0/24`) or the `ff04::/64` underlay subnet,
-/// is a reserved base or SSM null address, or carries malformed prefix-based
+/// is a reserved base or SSM null address, or contains malformed prefix-based
 /// or embedded-RP flags.
 #[derive(
     Clone,
@@ -126,6 +151,48 @@ use super::network::{NatTarget, Vni};
 #[serde(try_from = "IpAddr", into = "IpAddr")]
 pub struct ExternalMulticastIp(pub(crate) IpAddr);
 
+/// An [`ExternalMulticastIp`] split by address family, for exhaustive
+/// matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExternalMulticastIpFamily {
+    V4(ExternalMulticastIpv4),
+    V6(ExternalMulticastIpv6),
+}
+
+/// A validated IPv4 address for an external multicast group.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+)]
+#[serde(try_from = "Ipv4Addr", into = "Ipv4Addr")]
+pub struct ExternalMulticastIpv4(pub(crate) Ipv4Addr);
+
+/// A validated IPv6 address for an external multicast group.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+)]
+#[serde(try_from = "Ipv6Addr", into = "Ipv6Addr")]
+pub struct ExternalMulticastIpv6(pub(crate) Ipv6Addr);
+
 impl TryFrom<IpAddr> for ExternalMulticastIp {
     type Error = ExternalMulticastIpError;
 
@@ -137,6 +204,58 @@ impl TryFrom<IpAddr> for ExternalMulticastIp {
 impl From<ExternalMulticastIp> for IpAddr {
     fn from(addr: ExternalMulticastIp) -> Self {
         addr.0
+    }
+}
+
+impl TryFrom<Ipv4Addr> for ExternalMulticastIpv4 {
+    type Error = ExternalMulticastIpError;
+
+    fn try_from(addr: Ipv4Addr) -> Result<Self, Self::Error> {
+        Self::new(addr)
+    }
+}
+
+impl From<ExternalMulticastIpv4> for Ipv4Addr {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        addr.0
+    }
+}
+
+impl From<ExternalMulticastIpv4> for IpAddr {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        IpAddr::V4(addr.0)
+    }
+}
+
+impl From<ExternalMulticastIpv4> for ExternalMulticastIp {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        Self::v4(addr)
+    }
+}
+
+impl TryFrom<Ipv6Addr> for ExternalMulticastIpv6 {
+    type Error = ExternalMulticastIpError;
+
+    fn try_from(addr: Ipv6Addr) -> Result<Self, Self::Error> {
+        Self::new(addr)
+    }
+}
+
+impl From<ExternalMulticastIpv6> for Ipv6Addr {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        addr.0
+    }
+}
+
+impl From<ExternalMulticastIpv6> for IpAddr {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        IpAddr::V6(addr.0)
+    }
+}
+
+impl From<ExternalMulticastIpv6> for ExternalMulticastIp {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        Self::v6(addr)
     }
 }
 
@@ -268,6 +387,37 @@ pub enum MulticastGroupCreateExternalError {
     /// The internal forwarding config is missing or invalid.
     #[error(transparent)]
     InvalidInternalForwarding(#[from] ExternalInternalForwardingError),
+
+    /// The request's API version and version 15 disagree on whether the group
+    /// address is SSM. Version 15 changed the IPv6 SSM rules.
+    #[error(
+        "The Source-Specific Multicast classification of group IP {0} \
+         changed in API version 15.0.0. Use that version or later."
+    )]
+    SsmRangeMismatch(IpAddr),
+}
+
+const IPV6_SSM_RANGE_BEFORE_MCAST_EXTERNAL_SCOPE: Ipv6Net =
+    Ipv6Net::new_unchecked(Ipv6Addr::new(0xff30, 0, 0, 0, 0, 0, 0, 0), 12);
+
+// As of v14 (`OPENAPI_LINT`), `ff30::/12` is SSM. Reject the conversion if
+// v15 (`MCAST_EXTERNAL_SCOPE`) disagrees on whether the group is SSM.
+// v14 and earlier never shipped to customer racks, which means there was no
+// existing caller for this narrowing to break.
+pub fn ensure_ssm_range_matches(
+    addr: IpAddr,
+) -> Result<(), MulticastGroupCreateExternalError> {
+    let was_ssm = match addr {
+        IpAddr::V4(ipv4) => IPV4_SSM_SUBNET.contains(ipv4),
+        IpAddr::V6(ipv6) => {
+            IPV6_SSM_RANGE_BEFORE_MCAST_EXTERNAL_SCOPE.contains(ipv6)
+        }
+    };
+    if was_ssm == is_ssm_address(addr) {
+        Ok(())
+    } else {
+        Err(MulticastGroupCreateExternalError::SsmRangeMismatch(addr))
+    }
 }
 
 /// The reason an address cannot serve as a multicast `(S,G)` source.
@@ -415,7 +565,7 @@ pub enum MulticastSourceError {
 // `InvalidIp` in their signatures, and their callers would have to handle a
 // parse failure the constructors never produce.
 //
-// This follows `VniParseError` and `UnderlayMulticastParseError`.
+// This follows `VniParseError`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MulticastSourceParseError {
@@ -513,23 +663,24 @@ pub struct SsmMulticastIp(pub(crate) ExternalMulticastIp);
 
 /// A validated exact multicast source address.
 ///
-/// Sources must be unicast and use the same address family as the group. The
-/// rule set matches OPTE's source validator.
+/// Sources must be unicast and satisfy OPTE's source address rules.
+/// Request validation checks that each exact source and its group have the
+/// same address family.
 ///
 /// IPv4 loopback, broadcast, unspecified, link-local, and "this host on this
 /// network" (`0.0.0.0/8`, RFC 1122 §3.2.1.3) addresses are rejected as
 /// sources, as is the class E block (`240.0.0.0/4`), which RFC 1112 §4
 /// reserves and the IANA special-purpose registry (RFC 6890) marks as
-/// "Source: False". Shared address space (`100.64.0.0/10`, RFC 6598) is
-/// permitted because it can source traffic inside an operator network.
+/// "Source: False". A link-local source is not forwarded off-link
+/// (RFC 3927 §2.7), and a router SHOULD NOT forward a source on network 0
+/// (RFC 1812 §5.3.7); neither can match a source filter here. Shared address
+/// space (`100.64.0.0/10`, RFC 6598) is permitted because it can source
+/// traffic inside an operator network.
 ///
 /// IPv6 loopback, unspecified, link-local, IPv4-mapped (RFC 4291 §2.5.5.2),
 /// and IPv4-compatible (RFC 4291 §2.5.5.1) addresses are rejected as sources.
-/// A link-local source is never forwarded off-link (RFC 3927 §2.7, RFC 4291
-/// §2.5.6). `0.0.0.0/8` is marked as not forwardable in the IANA
-/// special-purpose registry (RFC 6890), and a router SHOULD NOT forward a
-/// source on network 0 (RFC 1812 §5.3.7). Neither could ever match a source
-/// filter.
+/// An IPv6 link-local source is not forwarded off-link either
+/// (RFC 4291 §2.5.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExactSource(pub(crate) IpAddr);
 
@@ -540,8 +691,9 @@ pub struct NonEmptyExactSources(pub(crate) Vec<ExactSource>);
 
 /// Stored source filter for an external multicast group.
 ///
-/// A list that is absent, empty, a singleton `Any` (wildcard), or containing
-/// `Any` alongside exact entries always collapses to just the singleton `Any`.
+/// For an ASM group, an omitted or empty source list gives
+/// [`SourceFilter::Any`]. A list containing [`SourceEntry::Any`] also gives
+/// that filter if each exact source matches the group's address family.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceFilter {
     /// Any source, maps to the `(*,G)` wildcard.
@@ -725,10 +877,10 @@ impl From<ExternalInternalForwarding> for InternalForwarding {
 /// or a mixture of `Any` and exact entries.
 ///
 /// A source of `Any` subsumes all exact source entries (related to the
-/// filter-mode merge rules of [RFC 3376] §3.2). Upon subsumption,
-/// every exact entry is validated first, then any-source constructs (mixed
-/// lists included) are canonicalized to an unrestricted filter
-/// at deserialization, and then exact-only lists are kept around.
+/// filter-mode merge rules of [RFC 3376] §3.2). Deserialization validates
+/// all exact source entries first. A list with an `Any` entry, mixed lists
+/// included, then becomes an unrestricted filter; an exact-only list remains
+/// as given.
 ///
 /// [RFC 1112]: https://www.rfc-editor.org/rfc/rfc1112.html
 /// [RFC 3376]: https://www.rfc-editor.org/rfc/rfc3376.html
@@ -769,169 +921,10 @@ pub struct SsmMulticastGroupCreate {
 /// On decode, this checks the group address, each exact source, and
 /// the address-family relationship. Source-list rules follow the appropriate
 /// ASM or SSM split.
-///
-/// # Examples
-///
-/// An SSM group with a populated NAT target:
-///
-/// ```
-/// use dpd_types_versions::latest::mcast::MulticastGroupCreateExternalEntry;
-///
-/// let body = serde_json::json!({
-///     "group_ip": "232.1.2.3",
-///     "tag": "client",
-///     "internal_forwarding": {
-///         "nat_target": {
-///             "internal_ip": "ff04::1",
-///             "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
-///             "vni": 100
-///         }
-///     },
-///     "external_forwarding": { "vlan_id": null },
-///     "sources": [{ "type": "exact", "value": "10.0.0.1" }]
-/// });
-///
-/// let group: MulticastGroupCreateExternalEntry =
-///     serde_json::from_value(body).unwrap();
-/// assert!(matches!(group, MulticastGroupCreateExternalEntry::Ssm(_)));
-/// ```
-///
-/// An ASM group with the source list omitted:
-///
-/// ```
-/// use dpd_types_versions::latest::mcast::MulticastGroupCreateExternalEntry;
-///
-/// let body = serde_json::json!({
-///     "group_ip": "239.1.2.3",
-///     "tag": null,
-///     "internal_forwarding": {
-///         "nat_target": {
-///             "internal_ip": "ff04::1",
-///             "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
-///             "vni": 100
-///         }
-///     },
-///
-///     "external_forwarding": { "vlan_id": null }
-/// });
-///
-/// let group: MulticastGroupCreateExternalEntry =
-///     serde_json::from_value(body).unwrap();
-/// assert!(matches!(group, MulticastGroupCreateExternalEntry::Asm(_)));
-/// ```
-///
-/// An ASM group may have exact sources, but a source of `Any` (wildcard), a
-/// singleton `[{ "type": "any" }]`, or an empty list all collapse to the same
-/// unrestricted shape.
-///
-/// ```
-/// use dpd_types_versions::latest::mcast::MulticastGroupCreateExternalEntry;
-///
-/// let mut body = serde_json::json!({
-///     "group_ip": "239.1.2.3",
-///     "tag": null,
-///     "internal_forwarding": {
-///         "nat_target": {
-///             "internal_ip": "ff04::1",
-///             "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
-///             "vni": 100
-///         }
-///     },
-///     "external_forwarding": { "vlan_id": null },
-///     "sources": [
-///         { "type": "exact", "value": "10.0.0.1" },
-///         { "type": "exact", "value": "10.0.0.2" }
-///     ]
-/// });
-///
-/// let entry: MulticastGroupCreateExternalEntry =
-///     serde_json::from_value(body.clone()).unwrap();
-/// let MulticastGroupCreateExternalEntry::Asm(group) = &entry else {
-///     panic!("239.1.2.3 is an ASM address");
-/// };
-/// assert_eq!(group.sources().unwrap().count(), 2);
-///
-/// for sources in [
-///     serde_json::json!([
-///         { "type": "any" },
-///         { "type": "exact", "value": "10.0.0.1" }
-///     ]),
-///     serde_json::json!([{ "type": "any" }]),
-///     serde_json::json!([]),
-/// ] {
-///     body["sources"] = sources;
-///     let entry: MulticastGroupCreateExternalEntry =
-///         serde_json::from_value(body.clone()).unwrap();
-///     let MulticastGroupCreateExternalEntry::Asm(group) = &entry else {
-///         panic!("239.1.2.3 is an ASM address");
-///     };
-///     assert!(group.allows_any_source());
-///     assert_eq!(
-///         serde_json::to_value(&entry).unwrap()["sources"],
-///         serde_json::Value::Null
-///     );
-/// }
-/// ```
-///
-/// An SSM group requires exact sources, while ASM can omit them. Both an
-/// absent list and a singleton `Any` (wildcard) are rejected:
-///
-/// ```
-/// use dpd_types_versions::latest::mcast::MulticastGroupCreateExternalEntry;
-///
-/// let mut body = serde_json::json!({
-///     "group_ip": "232.1.2.3",
-///     "tag": null,
-///     "internal_forwarding": {
-///         "nat_target": {
-///             "internal_ip": "ff04::1",
-///             "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
-///             "vni": 100
-///         }
-///     },
-///     "external_forwarding": { "vlan_id": null }
-/// });
-///
-/// let no_sources =
-///     serde_json::from_value::<MulticastGroupCreateExternalEntry>(body.clone());
-/// assert!(no_sources.is_err());
-///
-/// body["sources"] = serde_json::json!([{ "type": "any" }]);
-/// let singleton_any =
-///     serde_json::from_value::<MulticastGroupCreateExternalEntry>(body);
-/// assert!(singleton_any.is_err());
-/// ```
-///
-/// IPv6 SSM groups, in the `ff3x::/32` prefix of RFC 4607 and in `ffbx::/32`
-/// with the X flag set:
-///
-/// ```
-/// use dpd_types_versions::latest::mcast::MulticastGroupCreateExternalEntry;
-///
-/// for group_ip in ["ff3e::4000:1", "ffbe::4000:1"] {
-///     let body = serde_json::json!({
-///         "group_ip": group_ip,
-///         "tag": null,
-///         "internal_forwarding": {
-///             "nat_target": {
-///                 "internal_ip": "ff04::1",
-///                 "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
-///                 "vni": 100
-///             }
-///         },
-///         "external_forwarding": { "vlan_id": null },
-///         "sources": [{ "type": "exact", "value": "2001:db8::1" }]
-///     });
-///
-///     let group: MulticastGroupCreateExternalEntry =
-///         serde_json::from_value(body).unwrap();
-///     assert!(matches!(group, MulticastGroupCreateExternalEntry::Ssm(_)));
-/// }
-/// ```
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
-    try_from = "MulticastGroupCreateExternalEntryShadow",
-    into = "MulticastGroupCreateExternalEntryShadow"
+    try_from = "MulticastGroupCreateExternalEntryWire",
+    into = "MulticastGroupCreateExternalEntryWire"
 )]
 pub enum MulticastGroupCreateExternalEntry {
     /// Any-source group; the source filter is canonicalized at parse.
@@ -945,7 +938,7 @@ pub enum MulticastGroupCreateExternalEntry {
 /// The group IP address determines whether the group is ASM or SSM.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[schemars(rename = "MulticastGroupCreateExternalEntry")]
-pub(crate) struct MulticastGroupCreateExternalEntryShadow {
+pub(crate) struct MulticastGroupCreateExternalEntryWire {
     /// The multicast address for the group.
     pub(crate) group_ip: ExternalMulticastIp,
     /// Tag for validating update/delete requests. If a tag is not provided,
@@ -961,22 +954,21 @@ pub(crate) struct MulticastGroupCreateExternalEntryShadow {
     /// Optional source list.
     ///
     /// A source list can be absent from ASM group requests. If omitted,
-    /// empty, or containing `{"type": "any"}`, then the group permits every
+    /// empty, or containing an `any` entry, then the group permits every
     /// source (i.e., a wildcard).
     ///
     /// SSM groups require at least one exact source in the list and
-    /// reject `{"type": "any"}` entries. Sources must match the group's
-    /// address family.
+    /// reject `any` entries. Sources must match the group's address family.
     pub(crate) sources: Option<Vec<SourceEntry>>,
 }
 
-impl TryFrom<MulticastGroupCreateExternalEntryShadow>
+impl TryFrom<MulticastGroupCreateExternalEntryWire>
     for MulticastGroupCreateExternalEntry
 {
     type Error = MulticastGroupCreateExternalError;
 
     fn try_from(
-        entry: MulticastGroupCreateExternalEntryShadow,
+        entry: MulticastGroupCreateExternalEntryWire,
     ) -> Result<Self, Self::Error> {
         let classified =
             RequestSources::new(entry.group_ip, entry.sources.as_deref())?;
@@ -1005,7 +997,7 @@ impl TryFrom<MulticastGroupCreateExternalEntryShadow>
 }
 
 impl From<MulticastGroupCreateExternalEntry>
-    for MulticastGroupCreateExternalEntryShadow
+    for MulticastGroupCreateExternalEntryWire
 {
     fn from(entry: MulticastGroupCreateExternalEntry) -> Self {
         match entry {
@@ -1036,13 +1028,13 @@ impl From<MulticastGroupCreateExternalEntry>
 
 impl JsonSchema for MulticastGroupCreateExternalEntry {
     fn schema_name() -> String {
-        MulticastGroupCreateExternalEntryShadow::schema_name()
+        MulticastGroupCreateExternalEntryWire::schema_name()
     }
 
     fn json_schema(
         generator: &mut schemars::r#gen::SchemaGenerator,
     ) -> schemars::schema::Schema {
-        MulticastGroupCreateExternalEntryShadow::json_schema(generator)
+        MulticastGroupCreateExternalEntryWire::json_schema(generator)
     }
 }
 
@@ -1054,6 +1046,12 @@ impl TryFrom<v14::mcast::MulticastGroupCreateExternalEntry>
     fn try_from(
         entry: v14::mcast::MulticastGroupCreateExternalEntry,
     ) -> Result<Self, Self::Error> {
+        ensure_ssm_range_matches(entry.group_ip)?;
+        let group_ip = ExternalMulticastIp::new(entry.group_ip)?;
+        // As of v14 (`OPENAPI_LINT`), dpd accepted sources that v15
+        // (`MCAST_EXTERNAL_SCOPE`) rejects, e.g., `0.0.0.0/8` and
+        // `240.0.0.0/4`. v14 and earlier never reached legit racks, which
+        // means there was no existing caller for these checks to break.
         let sources = entry
             .sources
             .map(|sources| {
@@ -1061,8 +1059,8 @@ impl TryFrom<v14::mcast::MulticastGroupCreateExternalEntry>
             })
             .transpose()?;
 
-        Self::try_from(MulticastGroupCreateExternalEntryShadow {
-            group_ip: ExternalMulticastIp::new(entry.group_ip)?,
+        Self::try_from(MulticastGroupCreateExternalEntryWire {
+            group_ip,
             tag: entry.tag,
             internal_forwarding: entry.internal_forwarding.try_into()?,
             external_forwarding: entry.external_forwarding,
@@ -1098,15 +1096,15 @@ impl TryFrom<v14::mcast::MulticastGroupUpdateExternalEntry>
     ) -> Result<Self, Self::Error> {
         let sources = entry
             .sources
-            .unwrap_or_default()
-            .into_iter()
-            .map(SourceEntry::try_from)
-            .collect::<Result<_, _>>()?;
+            .map(|sources| {
+                sources.into_iter().map(SourceEntry::try_from).collect()
+            })
+            .transpose()?;
 
         Ok(Self {
             internal_forwarding: entry.internal_forwarding.try_into()?,
             external_forwarding: entry.external_forwarding,
-            sources: Some(sources),
+            sources,
         })
     }
 }
@@ -1168,7 +1166,7 @@ impl From<MulticastGroupExternalResponse>
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MulticastGroupResponse {
-    /// An internal group on the underlay, with members.
+    /// An internal group on the underlay and its members, if it has any.
     Underlay(MulticastGroupUnderlayResponse),
     /// An external overlay group containing a NAT target and VLAN
     /// configuration, having no direct members.
@@ -1184,318 +1182,65 @@ impl From<MulticastGroupResponse> for v14::mcast::MulticastGroupResponse {
     }
 }
 
-const IPV4_RESERVED_BASE: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 0);
-const IPV4_SSM_RESERVED_NULL: Ipv4Addr = Ipv4Addr::new(232, 0, 0, 0);
-const IPV6_SSM_NULL_GROUP_ID: u32 = 0x4000_0000;
-const IPV6_SCOPE_MASK: u16 = 0x000f;
-const IPV6_SCOPE_RESERVED_ZERO: u16 = 0x0;
-const IPV6_SCOPE_INTERFACE_LOCAL: u16 = 0x1;
-const IPV6_SCOPE_LINK_LOCAL: u16 = 0x2;
+/// Tag for identifying and authorizing multicast group operations.
+///
+/// Tag format: 1 to 80 ASCII bytes containing alphanumeric characters,
+/// hyphens, underscores, colons, or periods. Default format is
+/// `{uuid}:{group_ip}`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct MulticastTag(
+    #[schemars(
+        length(min = 1, max = 80),
+        regex(pattern = r"^[a-zA-Z0-9_.:-]+$")
+    )]
+    pub(crate) String,
+);
 
-// Flags field: the nibble above scope (RFC 4291 §2.7).
-const IPV6_FLAGS_SHIFT: u16 = 4;
-const IPV6_FLAGS_MASK: u16 = 0xf;
-const IPV6_FLAG_TRANSIENT: u16 = 0x1;
-const IPV6_FLAG_PREFIX_BASED: u16 = 0x2;
-const IPV6_FLAG_EMBEDDED_RP: u16 = 0x4;
-
-// RIID and prefix length in the second segment (RFC 3956 §3, RFC 3306 §4).
-const IPV6_RIID_SHIFT: u16 = 8;
-const IPV6_RIID_MASK: u16 = 0xf;
-const IPV6_PREFIX_BASED_PLEN_MASK: u16 = 0xff;
-const IPV6_PREFIX_BASED_MAX_PLEN: u16 = 64;
-
-// SSM flag pattern: R=0, P=T=1 (RFC 7371 §4.1.2).
-const IPV6_SSM_PREFIX: u16 = 0xff30;
-const IPV6_SSM_PREFIX_MASK: u16 = 0xff70;
-
-fn embedded_rendezvous_point_address(
-    segs: [u16; 8],
-    plen: u16,
-    riid: u16,
-) -> Ipv6Addr {
-    let mut rp = [0u16; 8];
-    for (index, segment) in segs[2..6].iter().enumerate() {
-        let offset = (index as u16) * 16;
-        rp[index] = if offset >= plen {
-            0
-        } else if offset + 16 > plen {
-            segment & (!0u16 << (16 - (plen - offset)))
-        } else {
-            *segment
-        };
-    }
-    rp[7] = riid;
-    Ipv6Addr::from(rp)
+/// Path parameter for multicast tag-based operations.
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct MulticastTagPath {
+    // Older versions convert unchecked tags into this type, which makes the
+    // field a `String`. Version 15 requests validate it on deserialization.
+    #[serde(deserialize_with = "deserialize_multicast_tag")]
+    #[schemars(with = "MulticastTag")]
+    pub tag: String,
 }
 
-fn is_usable_rendezvous_point_address(rp: Ipv6Addr) -> bool {
-    let first = rp.segments()[0];
-    first != 0 && first & 0xffc0 != 0xfe80 && first >> 8 != 0xff
-}
-
-/// Check the embedded rendezvous point (RP) fields of an address with the R,
-/// P, and T flags set.
-///
-/// The prefix length must range from 1 through 64 ([RFC 3956] §4), the RP
-/// interface ID must be nonzero ([RFC 3956] §6.3), and the derived RP address
-/// must lie outside `::/16`, `fe80::/10`, and `ff00::/8` ([RFC 3956] §4).
-///
-/// # Errors
-///
-/// Returns the [`InvalidEmbeddedRp`] for the first rule the address fails
-/// at.
-///
-/// [RFC 3956]: https://www.rfc-editor.org/rfc/rfc3956.html
-fn validate_embedded_rendezvous_point(
-    segs: [u16; 8],
-    plen: u16,
-) -> Result<(), InvalidEmbeddedRp> {
-    if plen == 0 || plen > IPV6_PREFIX_BASED_MAX_PLEN {
-        return Err(InvalidEmbeddedRp::PrefixLengthOutOfRange(plen as u8));
-    }
-    let riid = (segs[1] >> IPV6_RIID_SHIFT) & IPV6_RIID_MASK;
-    if riid == 0 {
-        return Err(InvalidEmbeddedRp::ZeroInterfaceId);
-    }
-    let rp = embedded_rendezvous_point_address(segs, plen, riid);
-    is_usable_rendezvous_point_address(rp)
-        .then_some(())
-        .ok_or(InvalidEmbeddedRp::UnusableAddress(rp))
-}
-
-const fn ipv6_segments_are_ssm(segs: [u16; 8]) -> bool {
-    segs[0] & IPV6_SSM_PREFIX_MASK == IPV6_SSM_PREFIX
-        && segs[1] & IPV6_PREFIX_BASED_PLEN_MASK == 0
-}
-
-/// Reject an address that cannot identify an external multicast group.
-///
-/// This enforces the RFC constraints on the address, plus one Oxide allocation
-/// rule: the underlay subnet `ff04::/64` belongs to the internal multicast API.
-///
-/// Delegates to [`validate_external_multicast_ipv4`] or
-/// [`validate_external_multicast_ipv6`], which list each rule.
-pub fn validate_external_multicast_ip(
-    addr: IpAddr,
-) -> Result<(), ExternalMulticastIpError> {
-    match addr {
-        IpAddr::V4(ipv4) => validate_external_multicast_ipv4(ipv4),
-        IpAddr::V6(ipv6) => validate_external_multicast_ipv6(ipv6),
+impl From<v8::mcast::MulticastTagPath> for MulticastTagPath {
+    fn from(path: v8::mcast::MulticastTagPath) -> Self {
+        Self { tag: path.tag.0 }
     }
 }
 
-/// Reject an IPv4 address that cannot identify an external multicast group.
+/// Tag for multicast group validation.
 ///
-/// # Errors
-///
-/// Returns [`ExternalMulticastIpError::NotMulticast`] outside `224.0.0.0/4`,
-/// [`ExternalMulticastIpError::ReservedBaseAddress`] for `224.0.0.0`,
-/// [`ExternalMulticastIpError::LocalIpv4Scope`] for the rest of
-/// `224.0.0.0/24`, or [`ExternalMulticastIpError::ReservedSsmNull`] for
-/// `232.0.0.0`.
-pub fn validate_external_multicast_ipv4(
-    ipv4: Ipv4Addr,
-) -> Result<(), ExternalMulticastIpError> {
-    let addr = IpAddr::V4(ipv4);
-    if !ipv4.is_multicast() {
-        return Err(ExternalMulticastIpError::NotMulticast(addr));
-    }
-    if ipv4 == IPV4_RESERVED_BASE {
-        return Err(ExternalMulticastIpError::ReservedBaseAddress(addr));
-    }
-    if matches!(ipv4.octets(), [224, 0, 0, _]) {
-        return Err(ExternalMulticastIpError::LocalIpv4Scope(addr));
-    }
-    if ipv4 == IPV4_SSM_RESERVED_NULL {
-        return Err(ExternalMulticastIpError::ReservedSsmNull(addr));
-    }
-    Ok(())
-}
-
-/// Reject an IPv6 address that cannot identify an external multicast group.
-///
-/// # Errors
-///
-/// Returns the [`ExternalMulticastIpError`] for the first rule the address
-/// fails. Scope is checked first, then the `ff04::/64` underlay subnet, the
-/// reserved base address, the P, T, and R flag rules, and the SSM null address.
-pub fn validate_external_multicast_ipv6(
-    ipv6: Ipv6Addr,
-) -> Result<(), ExternalMulticastIpError> {
-    let addr = IpAddr::V6(ipv6);
-    if !ipv6.is_multicast() {
-        return Err(ExternalMulticastIpError::NotMulticast(addr));
-    }
-
-    // We classify on just the scope nibble. A /16 prefix comparison
-    // encodes flags=0 and would accept, e.g., ff11::1 despite its
-    // interface-local scope.
-    let segs = ipv6.segments();
-    match segs[0] & IPV6_SCOPE_MASK {
-        IPV6_SCOPE_RESERVED_ZERO => {
-            return Err(ExternalMulticastIpError::ReservedIpv6Scope(addr));
-        }
-        IPV6_SCOPE_INTERFACE_LOCAL | IPV6_SCOPE_LINK_LOCAL => {
-            return Err(ExternalMulticastIpError::LocalIpv6Scope(addr));
-        }
-        _ => {}
-    }
-
-    if UNDERLAY_MULTICAST_SUBNET.contains(ipv6) {
-        return Err(ExternalMulticastIpError::ReservedUnderlaySubnet(addr));
-    }
-
-    // With P set, the low octet of the 2nd segment is the prefix length.
+/// All groups have tags (auto-generated at creation if not provided).
+/// The provided tag must match the group's existing tag.
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub struct MulticastGroupTagQuery {
+    /// Tag that must match the group's existing tag.
     //
-    // See RFC 3306 §4 and RFC 7371 §4.1.1.
-    let flags = (segs[0] >> IPV6_FLAGS_SHIFT) & IPV6_FLAGS_MASK;
-    let plen = segs[1] & IPV6_PREFIX_BASED_PLEN_MASK;
-
-    if flags == 0 && segs[1..].iter().all(|seg| *seg == 0) {
-        return Err(ExternalMulticastIpError::ReservedBaseAddress(addr));
-    }
-
-    // R requires P and T (RFC 3956 §3, RFC 7371 §4.2.2), and P requires T
-    // (RFC 7371 §4.1.1).
-    let flag = |bit| flags & bit != 0;
-    let malformed =
-        |reason| ExternalMulticastIpError::MalformedEmbeddedRp { addr, reason };
-    match (
-        flag(IPV6_FLAG_EMBEDDED_RP),
-        flag(IPV6_FLAG_PREFIX_BASED),
-        flag(IPV6_FLAG_TRANSIENT),
-    ) {
-        (true, false, _) => {
-            return Err(malformed(InvalidEmbeddedRp::RequiresPrefixBased));
-        }
-        (true, true, false) => {
-            return Err(malformed(InvalidEmbeddedRp::RequiresTransient));
-        }
-        (true, true, true) => {
-            validate_embedded_rendezvous_point(segs, plen)
-                .map_err(malformed)?;
-        }
-        (false, true, false) => {
-            return Err(ExternalMulticastIpError::MalformedPrefixBased {
-                addr,
-            });
-        }
-        (false, _, _) => {}
-    }
-
-    // RFC 3306 §6 places the zero network prefix requirement on the node
-    // that forms an address, and RFC 4607 §1 has the system treat all of
-    // the ff3x::/32 block as SSM. The prefix matters only for the reserved
-    // null address ff3x::4000:0 (RFC 4607 §4.3), the one SSM destination
-    // rejected here. Group IDs below 0x4000_0000 are assigned with P=T=0
-    // (RFC 3307 §4.1), making them invalid SSM addresses that a router may
-    // drop (RFC 4607 §1). 0x4000_0001 through 0x7fff_ffff are reserved for
-    // IANA allocation (RFC 3307 §4.2), and 0x8000_0000 and above are the
-    // dynamic range (RFC 3307 §4.3), which RFC 10028 §3 partitions, with
-    // host SSM allocation at 0xf000_0000 through 0xfcff_ffff.
-    if ipv6_segments_are_ssm(segs) {
-        let within_prefix =
-            segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0;
-        let group_id = (u32::from(segs[6]) << 16) | u32::from(segs[7]);
-        if within_prefix && group_id == IPV6_SSM_NULL_GROUP_ID {
-            return Err(ExternalMulticastIpError::ReservedSsmNull(addr));
-        }
-    }
-
-    Ok(())
+    // Older versions convert unchecked tags into this type, which makes the
+    // field a `String`. Version 15 requests validate it on deserialization.
+    #[serde(deserialize_with = "deserialize_multicast_tag")]
+    #[schemars(with = "MulticastTag")]
+    pub tag: String,
 }
 
-/// Check whether an address is a source-specific multicast (SSM) address.
-///
-/// - IPv4 SSM uses `232.0.0.0/8` ([RFC 4607] §1).
-/// - IPv6 SSM covers `ff3x::/32` and `ffbx::/32`, the latter with the X flag
-///   set ([RFC 7371] §4.1.2).
-/// - Both IPv6 ranges require R=0, P=T=1 ([RFC 7371] §4.1.2) and a zero
-///   prefix length ([RFC 3306] §6). The `ff2` nibble ([RFC 7371] §4.1.1)
-///   and the `rsvd` nibble (RIID in [RFC 3956] §3) are ignored on receipt.
-///
-/// [RFC 3306]: https://www.rfc-editor.org/rfc/rfc3306.html
-/// [RFC 3956]: https://www.rfc-editor.org/rfc/rfc3956.html
-/// [RFC 4607]: https://www.rfc-editor.org/rfc/rfc4607.html
-/// [RFC 7371]: https://www.rfc-editor.org/rfc/rfc7371.html
-// Versioned here: receivers typically ignore the reserved bits, but in
-// categorizing `ffbx` and a nonzero `rsvd` nibble as SSM, we're taking a
-// flexible interpretation of RFC 7371 and RFC 3956.
-pub fn is_ssm_address(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(ipv4) => IPV4_SSM_SUBNET.contains(ipv4),
-        IpAddr::V6(ipv6) => ipv6_segments_are_ssm(ipv6.segments()),
+impl From<v8::mcast::MulticastGroupTagQuery> for MulticastGroupTagQuery {
+    fn from(query: v8::mcast::MulticastGroupTagQuery) -> Self {
+        Self { tag: query.tag.0 }
     }
 }
 
-const IPV4_SOURCE_RESERVED_FIRST_OCTET: u8 = 240;
-
-pub(crate) fn validate_unicast_source_ipv4(
-    addr: Ipv4Addr,
-) -> Result<(), MulticastSourceError> {
-    if addr.is_multicast() {
-        return Err(MulticastSourceError::NotUnicast(IpAddr::V4(addr)));
-    }
-    let reason = match addr.octets() {
-        [0, 0, 0, 0] => InvalidMulticastSource::Unspecified,
-        [127, ..] => InvalidMulticastSource::Loopback,
-        [255, 255, 255, 255] => InvalidMulticastSource::Broadcast,
-        [169, 254, ..] => InvalidMulticastSource::LinkLocal,
-        [0, ..] => InvalidMulticastSource::ThisNetwork,
-        [IPV4_SOURCE_RESERVED_FIRST_OCTET..=u8::MAX, ..] => {
-            InvalidMulticastSource::Reserved
-        }
-        _ => return Ok(()),
-    };
-    Err(MulticastSourceError::InvalidIpv4 { addr, reason })
-}
-
-pub(crate) fn validate_unicast_source_ipv6(
-    addr: Ipv6Addr,
-) -> Result<(), MulticastSourceError> {
-    if addr.is_multicast() {
-        return Err(MulticastSourceError::NotUnicast(IpAddr::V6(addr)));
-    }
-    let embedded =
-        |form| Err(MulticastSourceError::Ipv4Embedded { addr, form });
-    let reason = match addr.segments() {
-        [0, 0, 0, 0, 0, 0, 0, 0] => InvalidMulticastSource::Unspecified,
-        [0, 0, 0, 0, 0, 0, 0, 1] => InvalidMulticastSource::Loopback,
-        [0xfe80..=0xfebf, ..] => InvalidMulticastSource::LinkLocal,
-        [0, 0, 0, 0, 0, 0xffff, ..] => {
-            return embedded(EmbeddedIpv4::Mapped);
-        }
-        [0, 0, 0, 0, 0, 0, ..] => {
-            return embedded(EmbeddedIpv4::Compatible);
-        }
-        _ => return Ok(()),
-    };
-    Err(MulticastSourceError::InvalidIpv6 { addr, reason })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derives_embedded_rendezvous_point_address() {
-        for (group, expected) in [
-            ("ff7e:140:2001:db8:beef:feed::", "2001:db8:beef:feed::1"),
-            ("ff7e:120:2001:db8::", "2001:db8::1"),
-            ("ff7e:120:2001:db8:dead::", "2001:db8::1"),
-            ("ff7e:130:2001:db8:beef::", "2001:db8:beef::1"),
-            ("ff7e:128:2001:db8:beef::", "2001:db8:be00::1"),
-        ] {
-            let segs = group.parse::<Ipv6Addr>().unwrap().segments();
-            let plen = segs[1] & IPV6_PREFIX_BASED_PLEN_MASK;
-            let riid = (segs[1] >> IPV6_RIID_SHIFT) & IPV6_RIID_MASK;
-
-            assert_eq!(
-                embedded_rendezvous_point_address(segs, plen, riid),
-                expected.parse::<Ipv6Addr>().unwrap(),
-                "{group} should derive RP {expected}"
-            );
-        }
-    }
+fn deserialize_multicast_tag<'de, D>(
+    deserializer: D,
+) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    MulticastTag::deserialize(deserializer).map(Into::into)
 }

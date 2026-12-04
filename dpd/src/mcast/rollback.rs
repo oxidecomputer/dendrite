@@ -11,7 +11,7 @@
 //! rollback parameters once and provide reusable error handling throughout
 //! multi-step operations.
 
-use std::{fmt, net::IpAddr};
+use std::{collections::BTreeSet, fmt, net::IpAddr};
 
 use aal::{AsicError, AsicMulticastOps};
 use slog::{debug, error, warn};
@@ -19,11 +19,11 @@ use slog::{debug, error, warn};
 use super::{
     BitmapVlanUpdate, Direction, ExternalMulticastIp, ExternalNatTarget,
     GroupKind, IpSrc, MulticastGroup, MulticastGroupId, MulticastGroupMember,
-    MulticastReplicationInfo, Replication, SourceFilter, UnderlayMulticastIpv6,
-    clear_source_filter, mc_group_clear, mc_group_set, mc_port_clear,
-    mc_port_set, restore_source_filters, set_group_bitmap_entries,
-    set_replication_entry, set_source_filter, update_fwding_tables,
-    update_nat_tables,
+    MulticastReplicationInfo, Replication, SourceFilter, Underlay,
+    UnderlayGroup, UnderlayMulticastIpv6, clear_source_filter,
+    create_port_bitmap, mc_group_clear, mc_group_set, mc_port_clear,
+    mc_port_set, set_group_bitmap_entries, set_replication_entry,
+    set_source_filter, update_nat_tables,
 };
 use crate::{
     Switch, table,
@@ -32,15 +32,16 @@ use crate::{
 
 const ROLLBACK_FAILURE_MSG: &str = "failed operation during rollback";
 
-/// Consume all undo results and return the first rollback error, if any.
+/// Drain the iterator and return the first error, if any.
 ///
-/// Lazy undo steps execute during the fold, even after a failure.
+/// Advance the iterator after an error. An iterator built with `map` runs
+/// each undo step as its result is requested.
 // `try_fold` would skip remaining undo steps after the first error.
 #[allow(clippy::manual_try_fold)]
-pub(super) fn unwind_outcome(
+pub(super) fn drain_results(
     steps: impl IntoIterator<Item = DpdResult<()>>,
 ) -> DpdResult<()> {
-    steps.into_iter().fold(Ok(()), |unwind, step| unwind.and(step))
+    steps.into_iter().fold(Ok(()), |outcome, step| outcome.and(step))
 }
 
 /// Remove each filter entry, reporting failures without aborting early.
@@ -52,6 +53,32 @@ fn remove_source_filters<E>(
         .iter()
         .filter_map(|source| remove(source.clone()).err().map(|e| (source, e)))
         .collect()
+}
+
+/// Set the group's egress bitmap VLAN to `target_vlan_id`.
+/// Rewrite an external group's route first when the VLAN changes.
+fn restore_vlan_tables(
+    s: &Switch,
+    group: &MulticastGroup,
+    current_vlan_id: Option<u16>,
+    target_vlan_id: Option<u16>,
+) -> DpdResult<()> {
+    let route_changed = current_vlan_id != target_vlan_id
+        && matches!(group.kind, GroupKind::External(_));
+    let route = match group.ip() {
+        IpAddr::V4(ipv4) if route_changed => {
+            table::mcast::mcast_route::set_ipv4_entry(s, ipv4, target_vlan_id)
+        }
+        IpAddr::V6(ipv6) if route_changed => {
+            table::mcast::mcast_route::set_ipv6_entry(s, ipv6, target_vlan_id)
+        }
+        IpAddr::V4(_) | IpAddr::V6(_) => Ok(()),
+    };
+    match group.ip() {
+        IpAddr::V4(_) => route,
+        IpAddr::V6(_) => route
+            .and_then(|()| set_group_bitmap_entries(s, group, target_vlan_id)),
+    }
 }
 
 /// Trait providing shared rollback functionality for multicast group operations.
@@ -158,7 +185,7 @@ trait RollbackOps {
     }
 
     fn remove_source_filters(&self, sources: &SourceFilter) -> DpdResult<()> {
-        unwind_outcome(
+        drain_results(
             remove_source_filters(sources, |source| {
                 clear_source_filter(self.switch(), self.group_ip(), source)
             })
@@ -176,33 +203,14 @@ trait RollbackOps {
         )
     }
 
-    /// Rollback source filter changes.
-    fn rollback_source_filters(
-        &self,
-        new_sources: &SourceFilter,
-        orig_sources: &SourceFilter,
-    ) -> DpdResult<()> {
-        unwind_outcome(
-            restore_source_filters(
-                self.switch(),
-                self.group_ip(),
-                new_sources,
-                orig_sources,
+    fn restore_source_filters(&self, sources: &SourceFilter) -> DpdResult<()> {
+        drain_results(sources.iter().map(|source| {
+            self.log_rollback_error(
+                "restore source filter entry",
+                &format!("for source {source:?} and group {}", self.group_ip()),
+                set_source_filter(self.switch(), self.group_ip(), source),
             )
-            .err()
-            .into_iter()
-            .flatten()
-            .map(|(source, err)| {
-                self.log_rollback_error(
-                    "restore original source filters",
-                    &format!(
-                        "for source {source:?} and group {}",
-                        self.group_ip()
-                    ),
-                    Err::<(), _>(err),
-                )
-            }),
-        )
+        }))
     }
 
     /// Log a rollback failure and report it to the caller.
@@ -351,8 +359,11 @@ impl<'a> GroupCreateRollbackContext<'a> {
         err: DpdError,
         underlay_group: &MulticastGroup,
     ) -> DpdError {
+        // Keep the underlay's VLAN until cleanup succeeds. If the NAT
+        // entry remains, the underlay can still convey the external
+        // group's traffic.
         let restored =
-            unwind_outcome([self.remove_tables(), self.remove_groups()])
+            drain_results([self.remove_tables(), self.remove_groups()])
                 .and_then(|()| self.restore_bitmap_vlan(underlay_group, None));
         after_unwind(err, restored)
     }
@@ -361,18 +372,19 @@ impl<'a> GroupCreateRollbackContext<'a> {
     pub(crate) fn rollback(&self, err: DpdError) -> DpdError {
         after_unwind(
             err,
-            unwind_outcome([self.remove_tables(), self.remove_groups()]),
+            drain_results([self.remove_tables(), self.remove_groups()]),
         )
     }
 
     /// Remove multicast groups from ASIC.
     fn remove_groups(&self) -> DpdResult<()> {
-        // External groups don't destroy ASIC groups (they're shared with underlay group).
+        // External groups don't destroy ASIC groups (they're shared with
+        // underlay group).
         if !matches!(self.kind, CreateRollbackKind::Underlay) {
             return Ok(());
         }
 
-        unwind_outcome([
+        drain_results([
             self.log_rollback_error(
                 "remove external multicast group",
                 &format!(
@@ -394,7 +406,7 @@ impl<'a> GroupCreateRollbackContext<'a> {
 
     /// Remove table entries.
     fn remove_tables(&self) -> DpdResult<()> {
-        unwind_outcome([
+        drain_results([
             self.remove_underlay_entries(),
             // Source filters only exist for external groups (which have
             // NAT targets). Underlay groups don't have source filtering.
@@ -410,7 +422,16 @@ impl<'a> GroupCreateRollbackContext<'a> {
             return Ok(());
         };
 
-        unwind_outcome([
+        self.log_rollback_error(
+            "delete IPv6 replication entry",
+            &format!("for group {ipv6}"),
+            table::mcast::mcast_replication::clear_ipv6_entry(
+                self.switch,
+                ipv6,
+            ),
+        )
+        // Retain the bitmap while a replication entry may still use it.
+        .and_then(|()| {
             self.log_rollback_error(
                 "delete IPv6 egress bitmap entry",
                 &format!("for external group {}", self.external_id),
@@ -418,16 +439,8 @@ impl<'a> GroupCreateRollbackContext<'a> {
                     self.switch,
                     self.external_id,
                 ),
-            ),
-            self.log_rollback_error(
-                "delete IPv6 replication entry",
-                &format!("for group {ipv6}"),
-                table::mcast::mcast_replication::clear_ipv6_entry(
-                    self.switch,
-                    ipv6,
-                ),
-            ),
-        ])
+            )
+        })
     }
 
     fn remove_external_entries(&self) -> DpdResult<()> {
@@ -518,8 +531,9 @@ impl<'a> GroupUpdateRollbackContext<'a> {
 
     /// Create the rollback context for an update on the `original_group`.
     ///
-    /// `table_vlan_id` is the attempted VLAN for an external update, or the VLAN
-    /// propagated from the referencing external group for an underlay update.
+    /// `table_vlan_id` is the attempted VLAN for an external update, or the
+    /// VLAN propagated from the referencing external group for an underlay
+    /// update.
     ///
     /// On rollback, we restore the external group's original VLAN and leave
     /// the underlay group's one in place.
@@ -531,68 +545,66 @@ impl<'a> GroupUpdateRollbackContext<'a> {
         Self { switch, original_group, table_vlan_id }
     }
 
-    /// Restore table entries to original state.
-    fn restore_tables(&self) -> DpdResult<()> {
-        match &self.original_group.kind {
-            GroupKind::Underlay {
-                replication: Replication::Active { .. },
-                ..
-            } => self
-                .restore_fwding_tables()
-                .and_then(|()| self.restore_replication()),
-            GroupKind::Underlay { replication: Replication::Empty, .. } => {
-                unwind_outcome([
-                    self.remove_added_bitmap(),
-                    self.restore_fwding_tables(),
-                ])
-            }
-            GroupKind::External { .. } => self.restore_fwding_tables(),
-        }
+    fn restore_union_bitmap(
+        &self,
+        added_ports: &[MulticastGroupMember],
+    ) -> DpdResult<()> {
+        let bitmap = create_port_bitmap(
+            self.original_group.members().chain(added_ports),
+            Direction::External,
+        );
+        self.log_rollback_error(
+            "restore decap bitmap",
+            &format!("for group {}", self.group_ip()),
+            table::mcast::mcast_egress::set_bitmap_entry(
+                self.switch,
+                self.external_group_id(),
+                &bitmap,
+                self.table_vlan_id,
+            ),
+        )
     }
 
     fn restore_replication(&self) -> DpdResult<()> {
-        let GroupKind::Underlay {
-            group_ip,
-            replication: Replication::Active { info: repl, .. },
-        } = &self.original_group.kind
-        else {
+        let Some(group) = self.original_group.as_underlay() else {
+            return Ok(());
+        };
+        let Replication::Active { info: repl, .. } = group.replication() else {
             return Ok(());
         };
 
         self.log_rollback_error(
             "restore replication settings",
-            &format!("for group {group_ip}"),
-            set_replication_entry(self.switch, self.original_group, repl),
+            &format!("for group {}", group.group_ip()),
+            set_replication_entry(self.switch, group, repl),
         )
     }
 
     fn remove_added_bitmap(&self) -> DpdResult<()> {
-        let GroupKind::Underlay { replication: Replication::Empty, .. } =
-            &self.original_group.kind
-        else {
+        let Some(group) = self.original_group.as_underlay() else {
+            return Ok(());
+        };
+        let Replication::Empty = group.replication() else {
             return Ok(());
         };
 
         self.log_rollback_error(
             "delete newly added multicast bitmap",
             &format!("for group {}", self.group_ip()),
-            super::cleanup_empty_group_replication(
-                self.switch,
-                self.original_group,
-            ),
+            super::cleanup_empty_group_replication(self.switch, group),
         )
     }
 
     fn restore_fwding_tables(&self) -> DpdResult<()> {
         let restore_vlan_id = match &self.original_group.kind {
-            GroupKind::External { vlan_id, .. } => *vlan_id,
-            GroupKind::Underlay { .. } => self.table_vlan_id,
+            GroupKind::External(external) => external.vlan_id,
+            GroupKind::Underlay(_) => self.table_vlan_id,
         };
 
         self.log_rollback_error(
             "restore VLAN settings",
             &format!("for group {}", self.group_ip()),
-            update_fwding_tables(
+            restore_vlan_tables(
                 self.switch,
                 self.original_group,
                 self.table_vlan_id,
@@ -601,34 +613,50 @@ impl<'a> GroupUpdateRollbackContext<'a> {
         )
     }
 
-    /// Rollback external group updates.
-    ///
-    /// Note: `new_sources` should be the normalized sources that were actually
-    /// applied to the tables (not the raw request sources).
-    pub(crate) fn rollback_external(
+    pub(super) fn clear_added_source_filters(
         &self,
-        err: DpdError,
-        new_sources: &SourceFilter,
-    ) -> DpdError {
-        // Underlay groups have no source filters to restore.
-        let unwind = match &self.original_group.kind {
-            GroupKind::External { sources, .. } => {
-                self.rollback_source_filters(new_sources, sources)
-            }
-            GroupKind::Underlay { .. } => Ok(()),
-        };
-        after_unwind(err, unwind.and(self.restore_fwding_tables()))
+        sources: &BTreeSet<IpSrc>,
+    ) -> DpdResult<()> {
+        drain_results(sources.iter().cloned().map(|source| {
+            self.log_rollback_error(
+                "delete source filter entry",
+                &format!("for source {source:?} and group {}", self.group_ip()),
+                clear_source_filter(self.switch, self.group_ip(), source),
+            )
+        }))
     }
 
+    pub(super) fn rollback_external(
+        &self,
+        err: DpdError,
+        sources_to_restore: Option<&SourceFilter>,
+    ) -> DpdError {
+        let unwind = sources_to_restore
+            .map_or(Ok(()), |sources| self.restore_source_filters(sources));
+        after_unwind(after_unwind(err, unwind), self.restore_fwding_tables())
+    }
+
+    /// Restore the NAT target and bitmap VLANs after a failed update.
+    ///
+    /// Returns the attempted underlay IP for
+    /// [`MulticastGroupData::pending_repairs`] if restoring the incumbent
+    /// target's bitmap or NAT entry fails.
+    ///
+    /// [`MulticastGroupData::pending_repairs`]: super::MulticastGroupData::pending_repairs
     pub(super) fn restore_retarget(
         &self,
         target_bitmap: Option<&BitmapVlanUpdate<'_>>,
         original_nat: Option<ExternalNatTarget>,
+        attempted_nat: ExternalNatTarget,
         stale_bitmap: Option<&MulticastGroup>,
-    ) -> (DpdResult<()>, bool) {
+    ) -> (DpdResult<()>, Option<UnderlayMulticastIpv6>) {
+        // `?` exits only the closure, which keeps the NAT result separate from
+        // the bitmap restore below.
         let nat_restored = (|| {
             let Some(nat_target) = original_nat else { return Ok(()) };
             if let Some(group) = stale_bitmap {
+                // Restore the original target's VLAN before pointing NAT
+                // back to it.
                 self.restore_bitmap_vlan(group, self.original_group.vlan_id())?;
             }
             let group_ip = self.group_ip();
@@ -639,14 +667,17 @@ impl<'a> GroupUpdateRollbackContext<'a> {
             )
         })();
 
-        let nat_pending = nat_restored.is_err();
+        let nat_repair_target =
+            nat_restored.is_err().then(|| attempted_nat.into());
+        // After a retarget, keep the attempted target's VLAN until NAT
+        // points back at the original target.
         let restored = nat_restored.and_then(|()| {
             if let Some(update) = target_bitmap {
                 self.restore_bitmap_vlan(update.group, update.old_vlan_id)?;
             }
             Ok(())
         });
-        (restored, nat_pending)
+        (restored, nat_repair_target)
     }
 
     /// Undo an underlay group's port changes, restore its tables, and report
@@ -658,25 +689,51 @@ impl<'a> GroupUpdateRollbackContext<'a> {
         added_ports: &[MulticastGroupMember],
         removed_ports: &[MulticastGroupMember],
     ) -> DpdError {
-        after_unwind(
-            err,
-            self.rollback_underlay_update(added_ports, removed_ports, repl)
-                .and(self.restore_tables()),
-        )
+        let active = self.original_group.replication_info().is_some();
+        if active
+            && let Err(bitmap_err) = self.restore_union_bitmap(added_ports)
+        {
+            // Re-adding an external port here could forward an
+            // encapsulated copy to that port without its decap bit.
+            let ports = self.rollback_underlay_update(added_ports, &[], repl);
+            return after_unwind(after_unwind(err, Err(bitmap_err)), ports);
+        }
+
+        let ports =
+            self.rollback_underlay_update(added_ports, removed_ports, repl);
+        let tables = if active {
+            self.restore_replication().and_then(|()| {
+                if ports.is_ok()
+                    && added_ports
+                        .iter()
+                        .any(|m| m.direction == Direction::External)
+                {
+                    self.restore_fwding_tables()
+                } else {
+                    Ok(())
+                }
+            })
+        } else {
+            drain_results([
+                self.remove_added_bitmap(),
+                self.restore_fwding_tables(),
+            ])
+        };
+        after_unwind(after_unwind(err, ports), tables)
     }
 }
 
 /// Steps in deletion order.
 ///
-/// Rollback restores these steps based on the one that
-/// failed (compared by position in the sequence).
+/// Rollback may need to restore the failed step. The SDE can remove a
+/// table entry before returning a write error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DeleteStep {
-    /// The external group's source filter entries. Removal is per entry and
-    /// can stop partway, which is why rollback re-adds every source.
-    SourceFilters,
     /// The external group's NAT ingress entry.
     Nat,
+    /// The external group's source filter entries. Removal is per entry and
+    /// can stop partway, which is why rollback restores every source.
+    SourceFilters,
     /// The underlay group's replication entry.
     Replication,
     /// The underlay group's egress decap bitmap entry.
@@ -727,42 +784,79 @@ impl<'a> GroupDeleteRollbackContext<'a> {
 
     fn restore_tables(&self, failed_at: DeleteStep) -> DpdResult<()> {
         match &self.group.kind {
-            GroupKind::External { sources, nat_target, .. } => {
-                let restored = self.readd_source_filters(sources);
-                if failed_at > DeleteStep::Nat {
-                    restored.and(self.readd_nat(*nat_target))
-                } else {
-                    restored
-                }
-            }
-            GroupKind::Underlay {
-                replication: Replication::Active { info, .. },
-                ..
-            } => {
-                let restore_bitmap_and_replication = || {
-                    self.readd_bitmap()
-                        .and_then(|()| self.readd_replication(info))
+            // Stop at the first failed restore, keeping NAT from coming back
+            // without its source filters and the route without NAT.
+            GroupKind::External(external) => match failed_at {
+                DeleteStep::Nat => self.restore_nat(external.nat_target),
+                DeleteStep::SourceFilters => self
+                    .restore_source_filters(&external.sources)
+                    .and_then(|()| self.restore_nat(external.nat_target)),
+                DeleteStep::Route => self
+                    .restore_source_filters(&external.sources)
+                    .and_then(|()| self.restore_nat(external.nat_target))
+                    .and_then(|()| self.restore_route(external.vlan_id)),
+                step @ (DeleteStep::Replication
+                | DeleteStep::Bitmap
+                | DeleteStep::Domains) => Err(self.inapplicable_step(step)),
+            },
+            GroupKind::Underlay(
+                underlay @ UnderlayGroup {
+                    replication: Replication::Active { info, .. },
+                    ..
+                },
+            ) => {
+                let group = Underlay { group: self.group, underlay };
+                let restore_bitmap_and_repl = || {
+                    self.restore_bitmap()
+                        .and_then(|()| self.restore_replication(group, info))
                 };
                 match failed_at {
-                    DeleteStep::Bitmap => self.readd_replication(info),
-                    DeleteStep::Route => restore_bitmap_and_replication(),
-                    DeleteStep::Domains => unwind_outcome([
-                        self.restore_domains(),
-                        restore_bitmap_and_replication(),
-                        self.readd_route(None),
+                    DeleteStep::Replication | DeleteStep::Bitmap => {
+                        restore_bitmap_and_repl()
+                    }
+                    DeleteStep::Route => drain_results([
+                        restore_bitmap_and_repl(),
+                        self.restore_route(None),
                     ]),
-                    _ => Ok(()),
+                    DeleteStep::Domains => drain_results([
+                        self.restore_domains(),
+                        restore_bitmap_and_repl(),
+                        self.restore_route(None),
+                    ]),
+                    step @ (DeleteStep::Nat | DeleteStep::SourceFilters) => {
+                        Err(self.inapplicable_step(step))
+                    }
                 }
             }
-            GroupKind::Underlay { .. } if failed_at == DeleteStep::Domains => {
-                unwind_outcome([self.restore_domains(), self.readd_route(None)])
-            }
-            GroupKind::Underlay { .. } => Ok(()),
+            GroupKind::Underlay(_) => match failed_at {
+                DeleteStep::Replication | DeleteStep::Bitmap => Ok(()),
+                DeleteStep::Route => self.restore_route(None),
+                DeleteStep::Domains => drain_results([
+                    self.restore_domains(),
+                    self.restore_route(None),
+                ]),
+                step @ (DeleteStep::Nat | DeleteStep::SourceFilters) => {
+                    Err(self.inapplicable_step(step))
+                }
+            },
         }
     }
 
+    /// Report a delete step that doesn't apply to the group's kind, e.g. a
+    /// NAT step for an underlay group. Reaching this "step" means that the
+    /// soft state is wrong.
+    ///
+    /// Returns a 500 rather than panicking because panic at this spot would
+    /// poison the multicast lock.
+    fn inapplicable_step(&self, step: DeleteStep) -> DpdError {
+        DpdError::Other(format!(
+            "delete step {step:?} does not apply to multicast group {}",
+            self.group_ip()
+        ))
+    }
+
     fn restore_domains(&self) -> DpdResult<()> {
-        unwind_outcome(
+        drain_results(
             [Direction::External, Direction::Underlay]
                 .into_iter()
                 .map(|direction| self.restore_domain(direction)),
@@ -786,7 +880,7 @@ impl<'a> GroupDeleteRollbackContext<'a> {
             return Ok(());
         };
 
-        unwind_outcome(
+        drain_results(
             members.iter().filter(|member| member.direction == direction).map(
                 |member| {
                     let added = self
@@ -799,7 +893,8 @@ impl<'a> GroupDeleteRollbackContext<'a> {
                     self.log_rollback_error(
                         "restore multicast group member",
                         &format!(
-                            "for port {} link {} in group {} with ID {group_id}",
+                            "for port {} link {} in group {} with ID \
+                             {group_id}",
                             member.port_id,
                             member.link_id,
                             self.group_ip()
@@ -811,17 +906,7 @@ impl<'a> GroupDeleteRollbackContext<'a> {
         )
     }
 
-    fn readd_source_filters(&self, sources: &SourceFilter) -> DpdResult<()> {
-        unwind_outcome(sources.iter().map(|source| {
-            self.log_rollback_error(
-                "restore source filter entry",
-                &format!("for source {source:?} and group {}", self.group_ip()),
-                set_source_filter(self.switch, self.group_ip(), source.clone()),
-            )
-        }))
-    }
-
-    fn readd_nat(
+    fn restore_nat(
         &self,
         nat_target: dpd_types::mcast::ExternalNatTarget,
     ) -> DpdResult<()> {
@@ -836,7 +921,7 @@ impl<'a> GroupDeleteRollbackContext<'a> {
         )
     }
 
-    fn readd_route(&self, vlan_id: Option<u16>) -> DpdResult<()> {
+    fn restore_route(&self, vlan_id: Option<u16>) -> DpdResult<()> {
         let result = match self.group_ip() {
             IpAddr::V4(ipv4) => table::mcast::mcast_route::set_ipv4_entry(
                 self.switch,
@@ -857,7 +942,7 @@ impl<'a> GroupDeleteRollbackContext<'a> {
         )
     }
 
-    fn readd_bitmap(&self) -> DpdResult<()> {
+    fn restore_bitmap(&self) -> DpdResult<()> {
         self.log_rollback_error(
             "restore multicast bitmap entry",
             &format!("for group {}", self.group.external_group_id()),
@@ -865,14 +950,15 @@ impl<'a> GroupDeleteRollbackContext<'a> {
         )
     }
 
-    fn readd_replication(
+    fn restore_replication(
         &self,
+        group: Underlay<'_>,
         info: &MulticastReplicationInfo,
     ) -> DpdResult<()> {
         self.log_rollback_error(
             "restore replication entry",
             &format!("for group {}", self.group_ip()),
-            set_replication_entry(self.switch, self.group, info),
+            set_replication_entry(self.switch, group, info),
         )
     }
 }
@@ -946,12 +1032,26 @@ mod chaos_tests {
         table::TableType,
     };
     use dpd_types::link::LinkId;
-    use dpd_types::mcast::{ExactSource, SourceEntry};
+    use dpd_types::mcast::{
+        ExactSource, MulticastGroupCreateExternalEntry,
+        MulticastGroupCreateUnderlayEntry, MulticastGroupUpdateExternalEntry,
+        MulticastGroupUpdateUnderlayEntry, SourceEntry,
+    };
     use slog::{Drain, KV};
 
     use super::*;
     use crate::{
-        Switch, config::Config, mcast::*, table::mcast::mcast_nat,
+        Switch,
+        config::Config,
+        mcast::{
+            api::{
+                add_group_external, add_group_underlay, del_group, get_group,
+                get_group_underlay, get_range, group_tag,
+                modify_group_external, modify_group_underlay, reset_tag,
+            },
+            *,
+        },
+        table::mcast::mcast_nat,
         types::DpdError,
     };
 
@@ -1029,14 +1129,14 @@ mod chaos_tests {
         underlay_ip: UnderlayMulticastIpv6,
     ) -> (UnderlayMulticastIpv6, GroupKey) {
         let underlay_key = GroupKey::underlay(underlay_ip);
-        let (external_scoped_group, underlay_scoped_group) = {
+        let (external_pooled_id, underlay_pooled_id) = {
             let mut groups = switch.mcast.lock().unwrap();
             (
                 groups.generate_group_id().unwrap(),
                 groups.generate_group_id().unwrap(),
             )
         };
-        let repl = MulticastReplicationInfo::new(external_scoped_group.id());
+        let repl = MulticastReplicationInfo::new(external_pooled_id.id());
         let members = vec![
             MulticastGroupMember {
                 port_id: RearPort::new(0).unwrap().into(),
@@ -1053,8 +1153,8 @@ mod chaos_tests {
         configure_underlay_tables(
             switch,
             underlay_ip,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
             Some(&repl),
             &members,
             None,
@@ -1064,27 +1164,27 @@ mod chaos_tests {
         create_asic_groups(
             switch,
             underlay_ip,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
         );
         add_ports_to_groups(
             switch,
             underlay_ip.into(),
             &members,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
             &repl,
         )
         .unwrap();
 
         let underlay = MulticastGroup {
-            external_scoped_group,
-            underlay_scoped_group,
+            external_pooled_id,
+            underlay_pooled_id,
             tag: "underlay-rollback-test".to_string(),
-            kind: GroupKind::Underlay {
+            kind: GroupKind::Underlay(UnderlayGroup {
                 group_ip: underlay_ip,
                 replication: Replication::new(repl, members),
-            },
+            }),
         };
         switch.mcast.lock().unwrap().groups.insert(underlay_key, underlay);
 
@@ -1098,7 +1198,7 @@ mod chaos_tests {
     ) -> (UnderlayMulticastIpv6, GroupKey) {
         let underlay_ip: UnderlayMulticastIpv6 = "ff04::123".parse().unwrap();
         let underlay_key = GroupKey::underlay(underlay_ip);
-        let (external_scoped_group, underlay_scoped_group) = {
+        let (external_pooled_id, underlay_pooled_id) = {
             let mut groups = switch.mcast.lock().unwrap();
             (
                 groups.generate_group_id().unwrap(),
@@ -1109,8 +1209,8 @@ mod chaos_tests {
         configure_underlay_tables(
             switch,
             underlay_ip,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
             None,
             &[],
             None,
@@ -1119,18 +1219,18 @@ mod chaos_tests {
         create_asic_groups(
             switch,
             underlay_ip,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
         );
 
         let underlay = MulticastGroup {
-            external_scoped_group,
-            underlay_scoped_group,
+            external_pooled_id,
+            underlay_pooled_id,
             tag: "underlay-empty-test".to_string(),
-            kind: GroupKind::Underlay {
+            kind: GroupKind::Underlay(UnderlayGroup {
                 group_ip: underlay_ip,
                 replication: Replication::Empty,
-            },
+            }),
         };
         switch.mcast.lock().unwrap().groups.insert(underlay_key, underlay);
 
@@ -1696,9 +1796,9 @@ mod chaos_tests {
 
         let group = &groups.groups[&group_key];
         assert_eq!(
-            serde_json::to_value(
-                MulticastGroupExternalResponse::try_from(group).unwrap()
-            )
+            serde_json::to_value(MulticastGroupExternalResponse::from(
+                group.as_external().unwrap()
+            ))
             .unwrap(),
             serde_json::to_value(og).unwrap()
         );
@@ -1792,10 +1892,8 @@ mod chaos_tests {
             );
             {
                 let mcast = switch.mcast.lock().unwrap();
-                assert_eq!(
-                    mcast.pending_repairs.get(&external_ip),
-                    Some(&None)
-                );
+                let repair = &mcast.pending_repairs[&external_ip];
+                assert_eq!(repair.nat_repair_target, None);
                 assert!(!mcast.pending_repairs.contains_key(&underlay_key));
                 assert!(!mcast.pending_repairs.contains_key(&target_key));
             }
@@ -1814,18 +1912,17 @@ mod chaos_tests {
             assert_eq!(serde_json::to_value(&listed[0]).unwrap(), stored);
 
             switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryAdd);
-            assert_eq!(
-                serde_json::to_value(get_group(&switch, external_ip).unwrap())
-                    .unwrap(),
-                stored,
-            );
+            let repaired = get_range(&switch, None, 3, None)
+                .unwrap()
+                .into_iter()
+                .find(|group| group.ip() == external_ip)
+                .unwrap();
+            assert_eq!(serde_json::to_value(repaired).unwrap(), stored);
             assert_eq!(
                 source_filter_prefixes(&switch, external_ip),
                 stored_sources
             );
             assert_eq!(route_action(&switch, external_ip), stored_route);
-
-            get_group(&switch, underlay_key.ip()).unwrap();
             assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
         }
     }
@@ -1943,6 +2040,7 @@ mod chaos_tests {
         let err = add_group_underlay(&switch, create()).unwrap_err();
         assert!(matches!(err, DpdError::Unwind { .. }), "{err:?}");
         assert_eq!(table_usage(&switch, TableType::McastIpv6).0, 1);
+        assert_eq!(table_usage(&switch, TableType::McastEgressDecapPorts).0, 1);
 
         let key = GroupKey::underlay(membership_group_ip());
         let retained = {
@@ -2028,7 +2126,7 @@ mod chaos_tests {
         let (switch, _logs) = chaos_switch(Config::default());
         create_membership_group(&switch, &members[..2]);
         let key = GroupKey::underlay(membership_group_ip());
-        switch.mcast.lock().unwrap().pending_repairs.insert(key, None);
+        switch.mcast.lock().unwrap().mark_pending([key]);
         switch
             .asic_hdl
             .inject_mc_faults(McOp::McPortList, CallRange::starting_at(1));
@@ -2144,12 +2242,9 @@ mod chaos_tests {
                     mcast.nat_target_refs.get(&underlay_ip).map(GroupKey::ip),
                     Some(external_ip),
                 );
-                serde_json::to_value(
-                    MulticastGroupExternalResponse::try_from(
-                        &mcast.groups[&external_ip],
-                    )
-                    .unwrap(),
-                )
+                serde_json::to_value(MulticastGroupExternalResponse::from(
+                    mcast.groups[&external_ip].as_external().unwrap(),
+                ))
                 .unwrap()
             };
 
@@ -2317,12 +2412,7 @@ mod chaos_tests {
                 underlay_ip.into(),
             )
             .unwrap();
-            switch
-                .mcast
-                .lock()
-                .unwrap()
-                .pending_repairs
-                .insert(underlay_key, None);
+            switch.mcast.lock().unwrap().mark_pending([underlay_key]);
             switch
                 .asic_hdl
                 .inject_mc_faults(McOp::McPortList, CallRange::starting_at(1));
@@ -2382,12 +2472,7 @@ mod chaos_tests {
                 ),
             )
             .unwrap();
-            switch
-                .mcast
-                .lock()
-                .unwrap()
-                .pending_repairs
-                .insert(target_key, None);
+            switch.mcast.lock().unwrap().mark_pending([target_key]);
 
             let retarget = || MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
@@ -2456,6 +2541,151 @@ mod chaos_tests {
     }
 
     #[test]
+    fn test_retarget_rollback_orders_source_filters_around_nat() {
+        for (group_ip, sources, prefix_len) in [
+            ("239.1.2.3", ["192.0.2.1", "192.0.2.2", "192.0.2.3"], 32),
+            ("ff0e::1", ["2001:db8::1", "2001:db8::2", "2001:db8::3"], 128),
+        ] {
+            let external_ip = group_ip.parse().unwrap();
+            let (_, source_table, nat_table) = external_tables(external_ip);
+            let [original_source, added_source, failing_source] = sources;
+            for fail_old_bitmap in [false, true] {
+                let (switch, _) = chaos_switch(Config::default());
+                let (underlay_ip, _) = install_underlay_group(&switch);
+                let (target_ip, _) = install_underlay_group_at(
+                    &switch,
+                    "ff04::124".parse().unwrap(),
+                );
+                let nat_target = external_nat_target(external_ip, underlay_ip);
+                let tag = "retarget-source-rollback-test";
+                add_group_external(
+                    &switch,
+                    external_entry(
+                        external_ip,
+                        tag,
+                        nat_target,
+                        Some(10),
+                        serde_json::json!([
+                            { "type": "exact", "value": original_source }
+                        ]),
+                    ),
+                )
+                .unwrap();
+                let original_sources =
+                    source_filter_prefixes(&switch, external_ip);
+                let original_target = nat_target_addr(&switch, external_ip);
+                switch.asic_hdl.inject_table_faults(
+                    source_table,
+                    TableOp::EntryDel,
+                    CallRange::starting_at(2),
+                );
+                let (requested_sources, installed_sources) = if fail_old_bitmap
+                {
+                    switch.asic_hdl.inject_table_faults(
+                        TableType::McastEgressDecapPorts,
+                        TableOp::EntryUpdate,
+                        CallRange::starting_at(2),
+                    );
+                    (vec![SourceEntry::Any], BTreeSet::new())
+                } else {
+                    switch.asic_hdl.inject_table_faults(
+                        source_table,
+                        TableOp::EntryAdd,
+                        CallRange::nth(2),
+                    );
+                    let sources = [added_source, failing_source]
+                        .map(|source| {
+                            SourceEntry::Exact(source.parse().unwrap())
+                        })
+                        .to_vec();
+                    let installed = format!("{added_source}/{prefix_len}");
+                    (sources, BTreeSet::from([installed]))
+                };
+
+                let err = modify_group_external(
+                    &switch,
+                    ExternalMulticastIp::new(external_ip).unwrap(),
+                    tag,
+                    MulticastGroupUpdateExternalEntry {
+                        internal_forwarding: ExternalInternalForwarding {
+                            nat_target: NatTarget {
+                                internal_ip: target_ip.into(),
+                                ..nat_target
+                            }
+                            .try_into()
+                            .unwrap(),
+                        },
+                        external_forwarding: ExternalForwarding {
+                            vlan_id: Some(20),
+                        },
+                        sources: Some(requested_sources),
+                    },
+                )
+                .unwrap_err();
+                assert!(matches!(err, DpdError::Unwind { .. }), "{err:?}");
+                let attempted_target =
+                    Some(Ipv6Addr::from(target_ip).to_string());
+                assert_eq!(
+                    nat_target_addr(&switch, external_ip),
+                    attempted_target,
+                );
+                assert_eq!(
+                    source_filter_prefixes(&switch, external_ip),
+                    installed_sources,
+                );
+
+                let err = get_group(&switch, external_ip).unwrap_err();
+                assert!(
+                    matches!(err, DpdError::McastRepairPending(_)),
+                    "{err:?}"
+                );
+                assert_eq!(
+                    nat_target_addr(&switch, external_ip),
+                    attempted_target,
+                );
+
+                switch.asic_hdl.clear_table_faults(
+                    TableType::McastEgressDecapPorts,
+                    TableOp::EntryUpdate,
+                );
+                switch
+                    .asic_hdl
+                    .clear_table_faults(source_table, TableOp::EntryDel);
+                switch.asic_hdl.inject_table_faults(
+                    nat_table,
+                    TableOp::EntryUpdate,
+                    CallRange::nth(1),
+                );
+                let err = get_group(&switch, external_ip).unwrap_err();
+                assert!(
+                    matches!(err, DpdError::McastRepairPending(_)),
+                    "{err:?}"
+                );
+                assert_eq!(
+                    nat_target_addr(&switch, external_ip),
+                    attempted_target,
+                );
+                assert!(
+                    source_filter_prefixes(&switch, external_ip).is_empty()
+                );
+
+                get_group(&switch, external_ip).unwrap();
+                assert_eq!(
+                    nat_target_addr(&switch, external_ip),
+                    original_target,
+                );
+                assert_eq!(
+                    source_filter_prefixes(&switch, external_ip),
+                    original_sources,
+                );
+                assert!(
+                    switch.mcast.lock().unwrap().pending_repairs.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_underlay_operations_repair_nat_first() {
         for external_ip in ["224.1.2.3", "ff0e::1"] {
             let external_ip: IpAddr = external_ip.parse().unwrap();
@@ -2471,7 +2701,7 @@ mod chaos_tests {
 
             let target_group_id = {
                 let mut mcast = switch.mcast.lock().unwrap();
-                mcast.pending_repairs.insert(unrelated_key, None);
+                mcast.mark_pending([unrelated_key]);
                 mcast.groups[&fixture.target_key].external_group_id()
             };
             assert_eq!(
@@ -2488,16 +2718,27 @@ mod chaos_tests {
 
             let (target_tag, members) =
                 underlay_tag_and_members(switch, fixture.target_key);
+            let target_ports =
+                switch.asic_hdl.mc_port_list(target_group_id).unwrap();
             let err = get_group(switch, fixture.target_key.ip()).unwrap_err();
             assert!(matches!(err, DpdError::McastRepairPending(_)), "{err:?}");
-            let err = modify_group_underlay(
-                switch,
-                fixture.target_ip,
-                &target_tag,
-                MulticastGroupUpdateUnderlayEntry { members },
-            )
-            .unwrap_err();
-            assert!(matches!(err, DpdError::McastRepairPending(_)), "{err:?}");
+            for members in [members, Vec::new()] {
+                let err = modify_group_underlay(
+                    switch,
+                    fixture.target_ip,
+                    &target_tag,
+                    MulticastGroupUpdateUnderlayEntry { members },
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, DpdError::McastRepairPending(_)),
+                    "{err:?}"
+                );
+                assert_eq!(
+                    switch.asic_hdl.mc_port_list(target_group_id).unwrap(),
+                    target_ports
+                );
+            }
             let err = del_group(switch, fixture.target_key.ip(), &target_tag)
                 .unwrap_err();
             assert!(matches!(err, DpdError::McastRepairPending(_)), "{err:?}");
@@ -2639,8 +2880,8 @@ mod chaos_tests {
             GroupKey::external(ExternalMulticastIp::new(external_ip).unwrap());
         let mcast = fixture.switch.mcast.lock().unwrap();
         assert_eq!(
-            mcast.pending_repairs.get(&group_key),
-            Some(&Some(target_ip)),
+            mcast.pending_repairs[&group_key].nat_repair_target,
+            Some(target_ip),
         );
         drop(mcast);
         fixture
@@ -2814,7 +3055,7 @@ mod chaos_tests {
     /// When `target_changed` is true, the NAT target moves to another underlay
     /// group and the old bitmap VLAN is cleared. Otherwise, the VLAN changes
     /// on the same underlay group.
-    fn external_update_readds_missing_bitmap(
+    fn external_update_restores_missing_bitmap(
         external_ip: IpAddr,
         target_changed: bool,
     ) {
@@ -2826,7 +3067,7 @@ mod chaos_tests {
             (underlay_ip, underlay_key)
         };
         let nat_target = external_nat_target(external_ip, underlay_ip);
-        let tag = "external-readd-test";
+        let tag = "external-restore-test";
 
         let entry =
             serde_json::from_value::<MulticastGroupCreateExternalEntry>(
@@ -2893,9 +3134,9 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_external_vlan_update_readds_missing_bitmap() {
+    fn test_external_vlan_update_restores_missing_bitmap() {
         for group_ip in ["224.1.2.3", "ff0e::1"] {
-            external_update_readds_missing_bitmap(
+            external_update_restores_missing_bitmap(
                 group_ip.parse().unwrap(),
                 false,
             );
@@ -2903,9 +3144,9 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_external_retarget_readds_missing_bitmap() {
+    fn test_external_retarget_restores_missing_bitmap() {
         for group_ip in ["224.1.2.3", "ff0e::1"] {
-            external_update_readds_missing_bitmap(
+            external_update_restores_missing_bitmap(
                 group_ip.parse().unwrap(),
                 true,
             );
@@ -2913,7 +3154,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_external_update_failure_keeps_readded_bitmap() {
+    fn test_external_update_failure_keeps_restored_bitmap() {
         for group_ip in ["224.1.2.3", "ff0e::1"] {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (_, _, nat_table) = external_tables(external_ip);
@@ -2923,7 +3164,7 @@ mod chaos_tests {
             let (switch, logs) = chaos_switch(config);
             let (underlay_ip, _) = install_underlay_group(&switch);
             let nat_target = external_nat_target(external_ip, underlay_ip);
-            let tag = "external-readd-rollback-test";
+            let tag = "external-restore-rollback-test";
 
             let entry = serde_json::from_value::<
                 MulticastGroupCreateExternalEntry,
@@ -2991,7 +3232,14 @@ mod chaos_tests {
                     serde_json::Value::Null,
                 );
                 let sources = SourceFilter::from(&entry);
-                configure_external_tables(&switch, &entry, &sources).unwrap();
+                configure_external_tables(
+                    &switch,
+                    entry.group_ip().into(),
+                    entry.internal_forwarding().nat_target.into(),
+                    entry.external_forwarding().vlan_id,
+                    &sources,
+                )
+                .unwrap();
 
                 if full {
                     for table in [route_table, source_table, nat_table] {
@@ -3013,8 +3261,14 @@ mod chaos_tests {
                         vlan_id,
                         serde_json::Value::Null,
                     );
-                    configure_external_tables(&switch, &entry, &sources)
-                        .unwrap();
+                    configure_external_tables(
+                        &switch,
+                        entry.group_ip().into(),
+                        entry.internal_forwarding().nat_target.into(),
+                        entry.external_forwarding().vlan_id,
+                        &sources,
+                    )
+                    .unwrap();
 
                     let expected_route = match vlan_id {
                         Some(vlan_id) => (
@@ -3143,7 +3397,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_underlay_update_readds_missing_entries() {
+    fn test_underlay_update_restores_missing_entries() {
         for membership_changed in [false, true] {
             for (repl_missing, bitmap_missing) in
                 [(true, false), (false, true), (true, true)]
@@ -3712,6 +3966,32 @@ mod chaos_tests {
     }
 
     #[test]
+    fn test_underlay_create_replaces_recycled_asic_group() {
+        let (switch, _logs) = chaos_switch(Config::default());
+        let recycled_id = {
+            let mut mcast = switch.mcast.lock().unwrap();
+            mcast.generate_group_id().unwrap().id()
+        };
+        switch.asic_hdl.mc_group_create(recycled_id).unwrap();
+        let member = rear_member(0, Direction::External);
+        let asic_id = switch
+            .port_link_to_asic_id(member.port_id, member.link_id)
+            .unwrap();
+        switch
+            .asic_hdl
+            .mc_port_add(recycled_id, asic_id, recycled_id, 0)
+            .unwrap();
+
+        create_membership_group(&switch, &[]);
+
+        assert_eq!(
+            membership_group_id(&switch, Direction::External),
+            recycled_id
+        );
+        assert!(switch.asic_hdl.mc_port_list(recycled_id).unwrap().is_empty());
+    }
+
+    #[test]
     fn test_external_update_after_underlay_abandoned_recreate() {
         external_update_after_underlay_abandoned(false);
     }
@@ -3818,11 +4098,11 @@ mod chaos_tests {
             before_decap,
             "underlay VLAN was cleared"
         );
-        assert_eq!(table_usage(&switch, nat_table), (1, 1, 0, 0));
+        assert_eq!(table_usage(&switch, nat_table), (1, 1, 0, 1));
         assert_eq!(
             table_usage(&switch, source_table),
-            (1, 2, 1, 0),
-            "source filters were not restored"
+            before_filters,
+            "source filters changed after the NAT delete failed"
         );
 
         let external_key =
@@ -3847,14 +4127,14 @@ mod chaos_tests {
 
         let (switch, logs) = chaos_switch(config);
         let underlay_ip: UnderlayMulticastIpv6 = "ff04::123".parse().unwrap();
-        let (external_scoped_group, underlay_scoped_group) = {
+        let (external_pooled_id, underlay_pooled_id) = {
             let mut groups = switch.mcast.lock().unwrap();
             (
                 groups.generate_group_id().unwrap(),
                 groups.generate_group_id().unwrap(),
             )
         };
-        let repl = MulticastReplicationInfo::new(external_scoped_group.id());
+        let repl = MulticastReplicationInfo::new(external_pooled_id.id());
         let members = vec![MulticastGroupMember {
             port_id: RearPort::new(0).unwrap().into(),
             link_id: LinkId(0),
@@ -3873,8 +4153,8 @@ mod chaos_tests {
         let err = configure_underlay_tables(
             &switch,
             underlay_ip,
-            external_scoped_group.id(),
-            underlay_scoped_group.id(),
+            external_pooled_id.id(),
+            underlay_pooled_id.id(),
             Some(&repl),
             &members,
             Some(10),
@@ -4002,6 +4282,7 @@ mod chaos_tests {
             .external_group_id();
         let before_bitmap = bitmap_entry(&switch, external_id);
         let before_repl = table_usage(&switch, TableType::McastIpv6).0;
+        let before_route = table_usage(&switch, TableType::RouteIpv6Mcast).0;
         assert!(before_bitmap.is_some());
         assert_eq!(before_repl, 1);
 
@@ -4010,6 +4291,10 @@ mod chaos_tests {
 
         assert_eq!(bitmap_entry(&switch, external_id), before_bitmap);
         assert_eq!(table_usage(&switch, TableType::McastIpv6).0, before_repl);
+        assert_eq!(
+            table_usage(&switch, TableType::RouteIpv6Mcast).0,
+            before_route
+        );
         assert!(
             switch.mcast.lock().unwrap().groups.contains_key(&underlay_key)
         );
@@ -4055,45 +4340,227 @@ mod chaos_tests {
         assert!(logs.entries.lock().unwrap().is_empty());
     }
 
+    fn is_del_after_remove_error(err: &DpdError) -> bool {
+        matches!(
+            err,
+            DpdError::Switch(aal::AsicError::Synthetic(op))
+                if *op == TableOp::EntryDelAfterRemove.to_string()
+        )
+    }
+
+    fn table_snapshots(
+        switch: &Switch,
+        tables: &[TableType],
+    ) -> Vec<(TableType, u32, serde_json::Value)> {
+        tables
+            .iter()
+            .map(|&table| {
+                (
+                    table,
+                    table_usage(switch, table).0,
+                    forwarding_table_snapshot(switch, table),
+                )
+            })
+            .collect()
+    }
+
+    fn del_underlay_fails_after_remove(failed_table: TableType) {
+        let tables = [
+            TableType::McastIpv6,
+            TableType::McastEgressDecapPorts,
+            TableType::RouteIpv6Mcast,
+        ];
+        let (switch, logs) = chaos_switch(Config::default());
+        let (underlay_ip, underlay_key) = install_underlay_group(&switch);
+        let (tag, members) = underlay_tag_and_members(&switch, underlay_key);
+        let external_id = switch.mcast.lock().unwrap().groups[&underlay_key]
+            .external_group_id();
+        for table in tables {
+            assert_eq!(table_usage(&switch, table).0, 1, "{table}");
+        }
+        {
+            let mut table = switch.table_get(failed_table).unwrap();
+            table.usage.size = table.usage.occupancy;
+        }
+        let before_tables = table_snapshots(&switch, &tables);
+        let before_bitmap = bitmap_entry(&switch, external_id);
+        let before_route = route_action(&switch, underlay_ip.into());
+        assert!(before_bitmap.is_some());
+        assert!(before_route.is_some());
+
+        switch.asic_hdl.inject_table_faults(
+            failed_table,
+            TableOp::EntryDelAfterRemove,
+            CallRange::nth(1),
+        );
+
+        let err = del_group(&switch, underlay_key.ip(), &tag).unwrap_err();
+        assert!(is_del_after_remove_error(&err), "{err:?}");
+
+        assert_eq!(
+            table_snapshots(&switch, &tables),
+            before_tables,
+            "tables differ after a failed delete on {failed_table}"
+        );
+        assert_eq!(bitmap_entry(&switch, external_id), before_bitmap);
+        assert_eq!(route_action(&switch, underlay_ip.into()), before_route);
+        assert_eq!(underlay_tag_and_members(&switch, underlay_key).1, members);
+        assert!(logs.entries.lock().unwrap().is_empty());
+
+        let response = modify_group_underlay(
+            &switch,
+            underlay_ip,
+            &tag,
+            MulticastGroupUpdateUnderlayEntry { members: members.clone() },
+        )
+        .unwrap();
+        assert_eq!(response.members, members);
+        assert_eq!(table_snapshots(&switch, &tables), before_tables);
+        assert!(logs.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_underlay_del_restores_removed_bitmap() {
+        del_underlay_fails_after_remove(TableType::McastEgressDecapPorts);
+    }
+
+    #[test]
+    fn test_underlay_del_restores_removed_route() {
+        del_underlay_fails_after_remove(TableType::RouteIpv6Mcast);
+    }
+
+    fn del_external_fails_after_remove(
+        failed_table: impl Fn(IpAddr) -> TableType,
+    ) {
+        for (group_ip, source) in
+            [("239.1.2.3", "192.0.2.1"), ("ff0e::1", "2001:db8::1")]
+        {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (route_table, source_table, nat_table) =
+                external_tables(external_ip);
+            let failed_table = failed_table(external_ip);
+            let tables = [
+                nat_table,
+                source_table,
+                route_table,
+                TableType::McastEgressDecapPorts,
+            ];
+            let (switch, logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            let tag = "external-del-after-remove-test";
+            let external_key = GroupKey::external(
+                ExternalMulticastIp::new(external_ip).unwrap(),
+            );
+            add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    tag,
+                    external_nat_target(external_ip, underlay_ip),
+                    Some(10),
+                    serde_json::json!([{ "type": "exact", "value": source }]),
+                ),
+            )
+            .unwrap();
+            for table in [nat_table, source_table] {
+                assert_eq!(
+                    table_usage(&switch, table).0,
+                    1,
+                    "{external_ip}: {table}"
+                );
+            }
+            let before_tables = table_snapshots(&switch, &tables);
+            let before_nat = nat_target_addr(&switch, external_ip);
+            let before_filters = source_filter_prefixes(&switch, external_ip);
+            let before_route = route_action(&switch, external_ip);
+            assert!(before_nat.is_some(), "{external_ip}");
+            assert_eq!(before_filters.len(), 1, "{external_ip}");
+            assert!(before_route.is_some(), "{external_ip}");
+
+            switch.asic_hdl.inject_table_faults(
+                failed_table,
+                TableOp::EntryDelAfterRemove,
+                CallRange::nth(1),
+            );
+
+            let err = del_group(&switch, external_ip, tag).unwrap_err();
+            assert!(is_del_after_remove_error(&err), "{external_ip}: {err:?}");
+
+            assert_eq!(
+                table_snapshots(&switch, &tables),
+                before_tables,
+                "{external_ip}: tables differ after a failed delete on \
+                 {failed_table}"
+            );
+            assert_eq!(
+                nat_target_addr(&switch, external_ip),
+                before_nat,
+                "{external_ip}"
+            );
+            assert_eq!(
+                source_filter_prefixes(&switch, external_ip),
+                before_filters,
+                "{external_ip}"
+            );
+            assert_eq!(
+                route_action(&switch, external_ip),
+                before_route,
+                "{external_ip}"
+            );
+            assert!(logs.entries.lock().unwrap().is_empty(), "{external_ip}");
+
+            let groups = switch.mcast.lock().unwrap();
+            assert!(groups.groups.contains_key(&external_key), "{external_ip}");
+            assert_eq!(
+                groups.nat_target_refs.get(&underlay_ip),
+                Some(&external_key),
+                "{external_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_external_del_restores_removed_nat() {
+        del_external_fails_after_remove(|group_ip| external_tables(group_ip).2);
+    }
+
+    #[test]
+    fn test_external_del_restores_removed_route() {
+        del_external_fails_after_remove(|group_ip| external_tables(group_ip).0);
+    }
+
     #[test]
     fn test_del_external_restore_failure_reports_unwind() {
         let external_ip: IpAddr = "239.1.2.3".parse().unwrap();
         let (route_table, source_table, nat_table) =
             external_tables(external_ip);
-        let mut config = Config::default();
-        config.asic_config.table_entry_del.values.insert(nat_table, 1.0);
-        config.asic_config.table_entry_add.values.insert(source_table, 1.0);
-
-        let (switch, logs) = chaos_switch(config);
+        let (switch, logs) = chaos_switch(Config::default());
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
         let nat_target = external_nat_target(external_ip, underlay_ip);
-        let IpAddr::V4(ipv4) = external_ip else { unreachable!() };
-        mcast_nat::set_ipv4_entry(&switch, ipv4, nat_target).unwrap();
-        table::mcast::mcast_route::set_ipv4_entry(&switch, ipv4, None).unwrap();
-
         let tag = "external-del-restore-failure-test";
         let group_ip = ExternalMulticastIp::new(external_ip).unwrap();
         let external_key = GroupKey::external(group_ip);
-        {
-            let mut groups = switch.mcast.lock().unwrap();
-            let underlay = &groups.groups[&underlay_key];
-            let external = MulticastGroup {
-                external_scoped_group: underlay.external_scoped_group.clone(),
-                underlay_scoped_group: underlay.underlay_scoped_group.clone(),
-                tag: tag.to_string(),
-                kind: GroupKind::External {
-                    group_ip,
-                    nat_target: nat_target.try_into().unwrap(),
-                    vlan_id: None,
-                    sources: SourceFilter::from_exact(["192.0.2.1"
-                        .parse::<ExactSource>()
-                        .unwrap()]),
-                },
-            };
-            groups.groups.insert(external_key, external);
-            groups.add_forwarding_refs(external_key, underlay_ip);
-        }
-
+        add_group_external(
+            &switch,
+            external_entry(
+                external_ip,
+                tag,
+                nat_target,
+                None,
+                serde_json::json!([{ "type": "exact", "value": "192.0.2.1" }]),
+            ),
+        )
+        .unwrap();
+        switch.asic_hdl.inject_table_faults(
+            route_table,
+            TableOp::EntryDel,
+            CallRange::nth(1),
+        );
+        switch.asic_hdl.inject_table_faults(
+            source_table,
+            TableOp::EntryAdd,
+            CallRange::starting_at(1),
+        );
         let before_route = table_usage(&switch, route_table);
 
         let err = del_group(&switch, external_ip, tag).unwrap_err();
@@ -4108,13 +4575,13 @@ mod chaos_tests {
         );
 
         let http_err = dropshot::HttpError::from(err);
-        assert_eq!(http_err.status_code.as_u16(), 418);
+        assert_eq!(http_err.status_code.as_u16(), 500);
         assert_eq!(
             http_err.error_code.as_deref(),
             Some(common::ROLLBACK_FAILURE_ERROR_CODE)
         );
 
-        assert_eq!(table_usage(&switch, nat_table), (1, 1, 0, 0));
+        assert_eq!(table_usage(&switch, nat_table), (0, 1, 1, 0));
         assert_eq!(table_usage(&switch, route_table), before_route);
         assert_eq!(table_usage(&switch, source_table).0, 0);
 
@@ -4128,6 +4595,8 @@ mod chaos_tests {
 
         let groups = switch.mcast.lock().unwrap();
         assert!(groups.groups.contains_key(&external_key));
+        assert!(groups.pending_repairs.contains_key(&external_key));
+        assert!(groups.pending_repairs.contains_key(&underlay_key));
         assert_eq!(
             groups.nat_target_refs.get(&underlay_ip),
             Some(&external_key)
@@ -4135,7 +4604,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_external_update_readds_missing_source_filters() {
+    fn test_external_update_restores_missing_source_filters() {
         for (group_ip, source_ips) in [
             ("224.1.2.3", ["192.0.2.1", "192.0.2.2", "192.0.2.3"]),
             ("ff0e::1", ["2001:db8::1", "2001:db8::2", "2001:db8::3"]),
@@ -4151,7 +4620,7 @@ mod chaos_tests {
                 let (underlay_ip, _) = install_underlay_group(&switch);
                 let (_, source_table, _) = external_tables(external_ip);
                 let nat_target = external_nat_target(external_ip, underlay_ip);
-                let tag = "external-readd-sources-test";
+                let tag = "external-restore-sources-test";
                 let initial_sources = [first, second];
                 let init_sources = initial_sources.map(
                     |ip| serde_json::json!({ "type": "exact", "value": ip }),
@@ -4243,7 +4712,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_underlay_update_rollback_readds_missing_repl() {
+    fn test_underlay_update_rollback_restores_missing_repl() {
         for port_remove_fails in [false, true] {
             let mut config = Config::default();
             if port_remove_fails {
@@ -4258,7 +4727,12 @@ mod chaos_tests {
             switch.asic_hdl.inject_table_faults(
                 TableType::McastEgressDecapPorts,
                 TableOp::EntryUpdate,
-                CallRange::between(2, 3),
+                CallRange::nth(2),
+            );
+            switch.asic_hdl.inject_table_faults(
+                TableType::McastIpv6,
+                TableOp::EntryAdd,
+                CallRange::nth(1),
             );
 
             table::mcast::mcast_replication::clear_ipv6_entry(
@@ -4286,11 +4760,6 @@ mod chaos_tests {
             )
             .unwrap_err();
 
-            let rollback_op = if port_remove_fails {
-                "mc_port_remove"
-            } else {
-                "table_entry_update"
-            };
             assert!(
                 matches!(
                     err,
@@ -4299,13 +4768,13 @@ mod chaos_tests {
                             init.as_ref(),
                             DpdError::Switch(
                                 aal::AsicError::Synthetic(op)
-                            ) if op == "table_entry_update"
-                        ) && unwind.len() == 1
+                            ) if op == "table_entry_add"
+                        ) && unwind.len() == 1 + usize::from(port_remove_fails)
                             && matches!(
                                 &unwind.head,
                                 DpdError::Switch(
                                     aal::AsicError::Synthetic(op)
-                                ) if op == rollback_op
+                                ) if op == "table_entry_update"
                             )
                 ),
                 "{err:?}"
@@ -4319,11 +4788,11 @@ mod chaos_tests {
 
             let expected: &[(&str, &str)] = if port_remove_fails {
                 &[
+                    ("restore decap bitmap", "table_entry_update"),
                     ("port changes", "mc_port_remove"),
-                    ("restore VLAN settings", "table_entry_update"),
                 ]
             } else {
-                &[("restore VLAN settings", "table_entry_update")]
+                &[("restore decap bitmap", "table_entry_update")]
             };
             {
                 let errs = logs.entries.lock().unwrap();
@@ -4361,7 +4830,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_del_external_rollback_bitmap_readd_hits_full_table() {
+    fn test_del_external_rollback_bitmap_restore_hits_full_table() {
         let external_ip: IpAddr = "239.1.2.3".parse().unwrap();
         let (route_table, _, nat_table) = external_tables(external_ip);
         let (switch, logs) = chaos_switch(Config::default());
@@ -4564,7 +5033,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_underlay_unchanged_update_readd_failure_keeps_members() {
+    fn test_underlay_unchanged_update_restore_failure_keeps_members() {
         let mut config = Config::default();
         config.asic_config.mc_config.mc_port_remove =
             asic::chaos::Chaos::new(1.0);
@@ -4727,7 +5196,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_put_readds_missing_external_nat_and_routes() {
+    fn test_put_restores_missing_external_nat_and_routes() {
         for external_ip in ["239.1.2.3", "ff0e::1"] {
             for vlan_id in [None, Some(10)] {
                 for (remove_nat, remove_route) in
@@ -4852,12 +5321,7 @@ mod chaos_tests {
             )
             .unwrap();
             assert_eq!(table_usage(&switch, TableType::RouteIpv6Mcast).0, 0);
-            switch
-                .mcast
-                .lock()
-                .unwrap()
-                .pending_repairs
-                .insert(underlay_key, None);
+            switch.mcast.lock().unwrap().mark_pending([underlay_key]);
 
             for _ in 0..2 {
                 let response = modify_group_underlay(
@@ -5010,6 +5474,31 @@ mod chaos_tests {
     }
 
     #[test]
+    fn test_failed_detached_retry_leaves_reads_unmodified() {
+        let (switch, _logs) = chaos_switch(Config::default());
+        create_membership_group(&switch, &membership_members());
+        let group_id = membership_group_id(&switch, Direction::External);
+        for reader in READERS {
+            let baseline = read_membership(&switch, reader);
+            switch
+                .asic_hdl
+                .inject_mc_faults(McOp::McDestroyDetached, CallRange::nth(1));
+
+            assert_eq!(
+                read_membership(&switch, reader),
+                baseline,
+                "{reader:?}"
+            );
+            let retry = switch.asic_hdl.mc_destroy_detached(group_id);
+            assert!(retry.is_ok(), "{reader:?} left cleanup fault: {retry:?}");
+            assert!(
+                switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                "{reader:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_underlay_member_order_is_consistent() {
         let unsorted = [
             rear_member(2, Direction::Underlay),
@@ -5093,7 +5582,8 @@ mod chaos_tests {
                 .get_mut(&GroupKey::underlay(membership_group_ip()))
                 .unwrap();
             let external_id = group.external_group_id();
-            let GroupKind::Underlay { replication, .. } = &mut group.kind
+            let GroupKind::Underlay(UnderlayGroup { replication, .. }) =
+                &mut group.kind
             else {
                 panic!("expected an underlay group");
             };
@@ -5101,9 +5591,7 @@ mod chaos_tests {
                 MulticastReplicationInfo::new(external_id),
                 &members,
             );
-            mcast
-                .pending_repairs
-                .insert(GroupKey::underlay(membership_group_ip()), None);
+            mcast.mark_pending([GroupKey::underlay(membership_group_ip())]);
         }
         switch.asic_hdl.inject_table_faults(
             TableType::McastIpv6,
@@ -5180,11 +5668,50 @@ mod chaos_tests {
             .mcast
             .lock()
             .unwrap()
-            .pending_repairs
-            .insert(GroupKey::underlay(membership_group_ip()), None);
+            .mark_pending([GroupKey::underlay(membership_group_ip())]);
 
         get_group_underlay(&switch, membership_group_ip()).unwrap();
         for group_id in group_ids {
+            assert!(switch.asic_hdl.mc_group_exists(group_id));
+        }
+        assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
+    }
+
+    #[test]
+    fn test_underlay_read_retries_failed_group_recreation() {
+        let members = membership_members();
+        let (switch, _logs) = chaos_switch(Config::default());
+        create_membership_group(&switch, &members);
+        let [external_id, underlay_id] =
+            [Direction::External, Direction::Underlay]
+                .map(|direction| membership_group_id(&switch, direction));
+        for group_id in [external_id, underlay_id] {
+            switch.asic_hdl.mc_group_destroy(group_id).unwrap();
+        }
+        assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
+
+        switch
+            .asic_hdl
+            .inject_mc_faults(McOp::McGroupCreate, CallRange::nth(2));
+        let err =
+            get_group_underlay(&switch, membership_group_ip()).unwrap_err();
+        assert!(matches!(err, DpdError::McastRepairPending(_)), "{err:?}");
+        assert!(switch.asic_hdl.mc_group_exists(external_id));
+        assert!(!switch.asic_hdl.mc_group_exists(underlay_id));
+        assert_eq!(stored_membership(&switch), members);
+        assert!(
+            switch
+                .mcast
+                .lock()
+                .unwrap()
+                .pending_repairs
+                .contains_key(&GroupKey::underlay(membership_group_ip()))
+        );
+
+        let response =
+            get_group_underlay(&switch, membership_group_ip()).unwrap();
+        assert!(response.members.is_empty(), "{:?}", response.members);
+        for group_id in [external_id, underlay_id] {
             assert!(switch.asic_hdl.mc_group_exists(group_id));
         }
         assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
@@ -5195,6 +5722,48 @@ mod chaos_tests {
         for reader in READERS {
             underlay_read_restores_tables(reader);
         }
+    }
+
+    #[test]
+    fn test_underlay_read_repair_keeps_decap_on_repl_err() {
+        let [external, underlay, _] = membership_members();
+        let members = [external.clone(), underlay.clone()];
+        let (switch, _) = chaos_switch(Config::default());
+        create_membership_group(&switch, &members);
+        let external_id = membership_group_id(&switch, Direction::External);
+        let port = switch
+            .port_link_to_asic_id(external.port_id, external.link_id)
+            .unwrap();
+        switch.asic_hdl.mc_port_remove(external_id, port).unwrap();
+        switch
+            .mcast
+            .lock()
+            .unwrap()
+            .mark_pending([GroupKey::underlay(membership_group_ip())]);
+        switch.asic_hdl.inject_table_faults(
+            TableType::McastIpv6,
+            TableOp::EntryUpdate,
+            CallRange::nth(1),
+        );
+
+        let err =
+            get_group_underlay(&switch, membership_group_ip()).unwrap_err();
+        assert!(matches!(err, DpdError::McastRepairPending(_)), "{err:?}");
+        assert_eq!(
+            bitmap_entry(&switch, external_id),
+            Some((create_port_bitmap(&members, Direction::External), None))
+        );
+
+        let repaired =
+            get_group_underlay(&switch, membership_group_ip()).unwrap();
+        assert_eq!(repaired.members, vec![underlay]);
+        assert_eq!(
+            bitmap_entry(&switch, external_id),
+            Some((
+                create_port_bitmap(&repaired.members, Direction::External),
+                None,
+            ))
+        );
     }
 
     fn underlay_read_restores_tables(reader: Reader) {
@@ -5258,8 +5827,7 @@ mod chaos_tests {
                 .mcast
                 .lock()
                 .unwrap()
-                .pending_repairs
-                .insert(GroupKey::underlay(membership_group_ip()), None);
+                .mark_pending([GroupKey::underlay(membership_group_ip())]);
             switch.asic_hdl.inject_table_faults(
                 failed_table,
                 TableOp::EntryAdd,
@@ -5382,8 +5950,7 @@ mod chaos_tests {
             .mcast
             .lock()
             .unwrap()
-            .pending_repairs
-            .insert(GroupKey::underlay(membership_group_ip()), None);
+            .mark_pending([GroupKey::underlay(membership_group_ip())]);
 
         put_membership(&switch, &members).unwrap();
 
@@ -5509,7 +6076,7 @@ mod chaos_tests {
             McOp::McPortAdd,
             CallRange::nth(tgt_members.len() as u64),
         );
-        switch.asic_hdl.inject_mc_faults(McOp::McPortRemove, CallRange::nth(1));
+        switch.asic_hdl.inject_mc_faults(McOp::McPortRemove, CallRange::nth(2));
         let err = put_membership(&switch, &tgt_members).unwrap_err();
         let DpdError::Unwind { initial, unwind } = &err else {
             panic!("expected a failed unwind: {err:?}");
@@ -5640,7 +6207,7 @@ mod chaos_tests {
             );
             switch
                 .asic_hdl
-                .inject_mc_faults(McOp::McPortRemove, CallRange::nth(1));
+                .inject_mc_faults(McOp::McPortRemove, CallRange::nth(2));
             let err = put_membership(&switch, &tgt_members).unwrap_err();
             let DpdError::Unwind { initial, unwind } = &err else {
                 panic!("{context}: expected a failed unwind: {err:?}");
@@ -5712,7 +6279,7 @@ mod chaos_tests {
             .unwrap();
             set_replication_entry(
                 &switch,
-                &group,
+                group.as_underlay().unwrap(),
                 &MulticastReplicationInfo::new(group.external_group_id()),
             )
             .unwrap();
@@ -5800,17 +6367,24 @@ mod chaos_tests {
     fn external_member_put_with_failed_unwind(
         init_members: &[MulticastGroupMember],
         tgt_members: &[MulticastGroupMember],
-        decap_update_failures: CallRange,
+        fail_repair_bitmap: bool,
         before_put: impl FnOnce(&Switch),
     ) -> (Switch, RollbackLog) {
         let (switch, logs) = chaos_switch(Config::default());
         create_membership_group(&switch, init_members);
         before_put(&switch);
         switch.asic_hdl.inject_table_faults(
-            TableType::McastEgressDecapPorts,
+            TableType::McastIpv6,
             TableOp::EntryUpdate,
-            decap_update_failures,
+            CallRange::nth(1),
         );
+        if fail_repair_bitmap {
+            switch.asic_hdl.inject_table_faults(
+                TableType::McastEgressDecapPorts,
+                TableOp::EntryUpdate,
+                CallRange::nth(3),
+            );
+        }
         let removals = init_members
             .iter()
             .filter(|member| !tgt_members.contains(member))
@@ -5854,7 +6428,7 @@ mod chaos_tests {
         let (switch, logs) = external_member_put_with_failed_unwind(
             &init_members,
             &tgt_members,
-            CallRange::nth(2),
+            false,
             |_| {},
         );
         let external_id = membership_group_id(&switch, Direction::External);
@@ -5877,30 +6451,21 @@ mod chaos_tests {
         assert_eq!(logs.entries.lock().unwrap().len(), 1);
     }
 
-    fn clear_external_member_put_faults(switch: &Switch) {
-        switch.asic_hdl.clear_table_faults(
-            TableType::McastEgressDecapPorts,
-            TableOp::EntryUpdate,
-        );
-        clear_membership_faults(switch);
-    }
-
     #[test]
     fn test_underlay_failed_unwind_reprogram_failure_clears_group() {
         let (init_members, tgt_members) = extending_members();
         let (switch, logs) = external_member_put_with_failed_unwind(
             &init_members,
             &tgt_members,
-            CallRange::starting_at(2),
+            true,
             |_| {},
         );
 
-        clear_external_member_put_faults(&switch);
         assert_failed_resync_cleared_group(&switch);
-        assert_eq!(logs.entries.lock().unwrap().len(), 2);
+        assert_eq!(logs.entries.lock().unwrap().len(), 1);
 
         assert_recreate_programs_exact_members(&switch, &tgt_members);
-        assert_eq!(logs.entries.lock().unwrap().len(), 2);
+        assert_eq!(logs.entries.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -5910,7 +6475,7 @@ mod chaos_tests {
         let (switch, logs) = external_member_put_with_failed_unwind(
             &init_members,
             &tgt_members,
-            CallRange::starting_at(2),
+            true,
             |switch| {
                 add_group_external(
                     switch,
@@ -5926,7 +6491,6 @@ mod chaos_tests {
             },
         );
 
-        clear_external_member_put_faults(&switch);
         let union = membership_members().to_vec();
         assert_eq!(stored_membership(&switch), union);
         assert_eq!(
@@ -5935,7 +6499,7 @@ mod chaos_tests {
         );
         assert_eq!(switch.asic_hdl.mc_domains().len(), 2);
         assert!(route_action(&switch, membership_group_ip().into()).is_some());
-        assert_eq!(logs.entries.lock().unwrap().len(), 2);
+        assert_eq!(logs.entries.lock().unwrap().len(), 1);
 
         get_group(&switch, external_ip).unwrap();
         assert!(route_action(&switch, external_ip).is_some());
@@ -5956,7 +6520,7 @@ mod chaos_tests {
             let (switch, logs) = external_member_put_with_failed_unwind(
                 &init_members,
                 &tgt_members,
-                CallRange::starting_at(2),
+                true,
                 |switch| {
                     if group_destroy_fails {
                         switch.asic_hdl.inject_mc_faults(
@@ -5973,7 +6537,6 @@ mod chaos_tests {
                 },
             );
 
-            clear_external_member_put_faults(&switch);
             switch.asic_hdl.clear_mc_faults(McOp::McGroupDestroy);
             switch.asic_hdl.clear_table_faults(
                 TableType::RouteIpv6Mcast,
@@ -5993,7 +6556,7 @@ mod chaos_tests {
                 u32::from(!group_destroy_fails)
             );
             assert_eq!(table_usage(&switch, TableType::McastIpv6).0, 0);
-            assert_eq!(logs.entries.lock().unwrap().len(), 2);
+            assert_eq!(logs.entries.lock().unwrap().len(), 1);
 
             del_group(
                 &switch,
@@ -6003,7 +6566,7 @@ mod chaos_tests {
             .unwrap();
             assert_failed_resync_cleared_group(&switch);
             assert_recreate_programs_exact_members(&switch, &tgt_members);
-            assert_eq!(logs.entries.lock().unwrap().len(), 2);
+            assert_eq!(logs.entries.lock().unwrap().len(), 1);
         }
     }
 
@@ -6179,19 +6742,68 @@ mod chaos_tests {
     }
 
     #[test]
+    fn test_pending_underlay_can_drain_without_replication_entry() {
+        let (switch, _logs) = chaos_switch(Config::default());
+        create_membership_group(&switch, &membership_members());
+        let group_ip = membership_group_ip();
+        table::mcast::mcast_replication::clear_ipv6_entry(
+            &switch,
+            group_ip.into(),
+        )
+        .unwrap();
+        switch
+            .mcast
+            .lock()
+            .unwrap()
+            .mark_pending([GroupKey::underlay(group_ip)]);
+        switch.asic_hdl.inject_table_faults(
+            TableType::McastIpv6,
+            TableOp::EntryAdd,
+            CallRange::starting_at(1),
+        );
+
+        let response = put_membership(&switch, &[]).unwrap();
+        assert!(response.members.is_empty());
+        assert_eq!(
+            asic_membership(&switch),
+            [Vec::<AsicId>::new(), Vec::new()]
+        );
+        assert_eq!(table_usage(&switch, TableType::McastIpv6).0, 0);
+        assert_eq!(table_usage(&switch, TableType::McastEgressDecapPorts).0, 0);
+        assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
+    }
+
+    #[test]
     fn test_underlay_unchanged_update_with_full_replication_table() {
         let [kept_member, added_member, _] = membership_members();
         let members = vec![kept_member, added_member];
         let (switch, logs) = chaos_switch(Config::default());
         create_membership_group(&switch, &members);
 
-        let before = table_usage(&switch, TableType::McastIpv6);
-        assert_eq!(before.0, 1);
         {
             let mut repl = switch.table_get(TableType::McastIpv6).unwrap();
+            assert_eq!(repl.usage.occupancy, 1);
             repl.usage.size = repl.usage.occupancy;
         }
+        switch.asic_hdl.inject_table_faults(
+            TableType::McastIpv6,
+            TableOp::EntryUpdate,
+            CallRange::nth(1),
+        );
 
+        let err = put_membership(&switch, &members).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DpdError::Switch(AsicError::Synthetic(ref op))
+                    if *op == TableOp::EntryUpdate.to_string()
+            ),
+            "{err:?}"
+        );
+        assert_eq!(stored_membership(&switch), members);
+        assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
+
+        let before = table_usage(&switch, TableType::McastIpv6);
         let response = put_membership(&switch, &members).unwrap();
         assert_eq!(response.members, members);
 
@@ -6202,6 +6814,39 @@ mod chaos_tests {
         assert_eq!(
             asic_membership(&switch),
             expected_membership(&switch, &members)
+        );
+        assert!(logs.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_underlay_update_rewrites_repl_before_narrowing_decap() {
+        let [external, underlay, _] = membership_members();
+        let members = [external, underlay.clone()];
+        let (switch, logs) = chaos_switch(Config::default());
+        create_membership_group(&switch, &members);
+        let external_id = membership_group_id(&switch, Direction::External);
+        let before_replication = table_usage(&switch, TableType::McastIpv6);
+        switch.asic_hdl.inject_table_faults(
+            TableType::McastEgressDecapPorts,
+            TableOp::EntryUpdate,
+            CallRange::nth(2),
+        );
+
+        let err = put_membership(&switch, &[underlay]).unwrap_err();
+        assert!(matches!(err, DpdError::Switch(_)), "{err:?}");
+        assert_eq!(
+            table_usage(&switch, TableType::McastIpv6),
+            (
+                before_replication.0,
+                before_replication.1,
+                before_replication.2,
+                before_replication.3 + 2,
+            )
+        );
+        assert_eq!(stored_membership(&switch), members);
+        assert_eq!(
+            bitmap_entry(&switch, external_id),
+            Some((create_port_bitmap(&members, Direction::External), None))
         );
         assert!(logs.entries.lock().unwrap().is_empty());
     }
