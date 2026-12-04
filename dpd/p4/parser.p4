@@ -482,6 +482,8 @@ parser IngressParser(
 	state parse_inner_ipv4 {
 		pkt.extract(hdr.inner_ipv4);
 
+		// In the presence of fragmentation, we cannot be certain that
+		// what follows is actually a TCP, UDP, or ICMP header.
 		transition select(
 			hdr.inner_ipv4.protocol,
 			hdr.inner_ipv4.mf,
@@ -594,6 +596,8 @@ parser EgressParser(
 	state parse_ipv4 {
 		pkt.extract(hdr.ipv4);
 
+		// In the presence of fragmentation, we cannot be certain that
+		// what follows is actually a TCP, UDP, or ICMP header.
 		transition select(
 			hdr.ipv4.protocol,
 			hdr.ipv4.mf,
@@ -730,6 +734,8 @@ parser EgressParser(
 	state parse_inner_ipv4 {
 		pkt.extract(hdr.inner_ipv4);
 
+		// In the presence of fragmentation, we cannot be certain that
+		// what follows is actually a TCP or UDP header.
 		transition select(
 			hdr.inner_ipv4.protocol,
 			hdr.inner_ipv4.mf,
