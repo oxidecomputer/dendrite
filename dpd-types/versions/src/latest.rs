@@ -90,6 +90,9 @@ pub mod mcast {
     pub use crate::v15::mcast::ExternalInternalForwardingError;
     pub use crate::v15::mcast::ExternalMulticastIp;
     pub use crate::v15::mcast::ExternalMulticastIpError;
+    pub use crate::v15::mcast::ExternalMulticastIpFamily;
+    pub use crate::v15::mcast::ExternalMulticastIpv4;
+    pub use crate::v15::mcast::ExternalMulticastIpv6;
     pub use crate::v15::mcast::ExternalNatTarget;
     pub use crate::v15::mcast::ExternalNatTargetError;
     pub use crate::v15::mcast::InvalidEmbeddedRp;

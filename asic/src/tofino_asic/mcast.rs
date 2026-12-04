@@ -36,12 +36,12 @@
 
 use std::collections::HashMap;
 
-use slog::{debug, error, info};
+use slog::{debug, error, info, warn};
 
 use crate::tofino_asic::bf_wrapper::*;
 use crate::tofino_asic::genpd::*;
 use crate::tofino_asic::{BF_MC_LAG_ARRAY_SIZE, BF_MC_PORT_ARRAY_SIZE};
-use crate::tofino_asic::{CheckError, Handle};
+use crate::tofino_asic::{CheckError, Handle, sde_error};
 
 use aal::{AsicError, AsicResult};
 
@@ -168,32 +168,68 @@ fn detach_node_from_group(
     // `Exists` means the SDE already cleared this node's group in its software
     // map from an earlier disassociation whose write list had failed.
     if let Err(AsicError::Exists(_)) = &res
-        && !node_is_associated(mcast_hdl, dev_id, node_hdl)?
+        && retained_node_assoc(mcast_hdl, dev_id, mgrp_hdl, node_hdl)?
+            == RetainedNode::Detached
     {
         return Ok(());
     }
     res
 }
 
-fn node_is_associated(
+/// The SDE's view of a node handle the backend retains for a domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedNode {
+    /// Associated with the domain's multicast group.
+    Associated,
+    /// Known to the SDE but associated to no group.
+    Detached,
+    /// No longer ours: the SDE does not know the handle, or the handle is
+    /// associated with another group. The SDE reuses freed handle numbers,
+    /// which means that a stale handle can name another domain's node.
+    ///
+    /// Callers forget the handle and never destroy or attach through it.
+    Gone,
+}
+
+/// Query the SDE's view of a node handle retained for `mgrp_hdl`.
+///
+/// The pinned SDE answers an unknown handle with `BF_INVALID_ARG`: the same
+/// status it returns for an invalid session or device, or a malformed handle.
+/// If `bf_mc_mgrp_get_count` succeeds for the same session and device,
+/// however, we treat the retained node handle as stale. A malformed handle
+/// lands there too; every retained handle came from `node_create`, and the
+/// callers only forget a stale handle, never act on it.
+fn retained_node_assoc(
     mcast_hdl: bf_mc_session_hdl_t,
     dev_id: bf_dev_id_t,
+    mgrp_hdl: bf_mc_mgrp_hdl_t,
     node_hdl: bf_mc_node_hdl_t,
-) -> AsicResult<bool> {
+) -> AsicResult<RetainedNode> {
     let mut is_associated = false;
-    unsafe {
+    let mut node_mgrp_hdl: bf_mc_mgrp_hdl_t = 0;
+    let status = unsafe {
         bf_mc_node_get_association(
             mcast_hdl,
             dev_id,
             node_hdl,
             &mut is_associated,
-            std::ptr::null_mut(),
+            &mut node_mgrp_hdl,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
-        .check_error("getting multicast node association")?;
+    };
+    match status {
+        BF_SUCCESS if !is_associated => Ok(RetainedNode::Detached),
+        BF_SUCCESS if node_mgrp_hdl == mgrp_hdl => Ok(RetainedNode::Associated),
+        BF_SUCCESS | BF_OBJECT_NOT_FOUND => Ok(RetainedNode::Gone),
+        BF_INVALID_ARG => {
+            let mut count = 0u32;
+            unsafe { bf_mc_mgrp_get_count(mcast_hdl, dev_id, &mut count) }
+                .check_error("checking multicast session")?;
+            Ok(RetainedNode::Gone)
+        }
+        err => Err(sde_error("getting multicast node association", err)),
     }
-    Ok(is_associated)
 }
 
 fn node_create(
@@ -248,8 +284,25 @@ fn detach_node(
     detached_nodes: &mut Vec<bf_mc_node_hdl_t>,
 ) -> AsicResult<()> {
     match detach_node_from_group(bf.mcast_hdl, bf.dev_id, mgrp_hdl, node_hdl) {
-        Ok(()) | Err(AsicError::Missing(_)) => {}
-        Err(e) => return Err(e),
+        Ok(()) => {}
+        Err(AsicError::Missing(_)) => {
+            if retained_node_assoc(bf.mcast_hdl, bf.dev_id, mgrp_hdl, node_hdl)?
+                == RetainedNode::Gone
+            {
+                return Ok(());
+            }
+        }
+        Err(e) => {
+            return match retained_node_assoc(
+                bf.mcast_hdl,
+                bf.dev_id,
+                mgrp_hdl,
+                node_hdl,
+            ) {
+                Ok(RetainedNode::Gone) => Ok(()),
+                _ => Err(e),
+            };
+        }
     }
 
     match node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
@@ -276,6 +329,14 @@ fn destroy_detached_nodes(
 ) -> Option<AsicError> {
     let mut first_error = None;
     for node_hdl in std::mem::take(&mut domain.detached_nodes) {
+        if let Ok(RetainedNode::Gone) = retained_node_assoc(
+            bf.mcast_hdl,
+            bf.dev_id,
+            domain.mgrp_hdl,
+            node_hdl,
+        ) {
+            continue;
+        }
         match node_destroy(bf.mcast_hdl, bf.dev_id, node_hdl) {
             Ok(()) | Err(AsicError::Missing(_)) => {}
             Err(e) => {
@@ -335,10 +396,14 @@ fn domain_ports(hdl: &Handle, domain: &DomainState) -> AsicResult<Vec<u16>> {
     let bf = hdl.bf_get();
 
     for (port, mc) in &domain.ports {
-        match node_is_associated(bf.mcast_hdl, bf.dev_id, mc.node_hdl) {
-            Ok(true) => list.push(*port),
-            Ok(false) | Err(AsicError::Missing(_)) => {}
-            Err(e) => return Err(e),
+        if retained_node_assoc(
+            bf.mcast_hdl,
+            bf.dev_id,
+            domain.mgrp_hdl,
+            mc.node_hdl,
+        )? == RetainedNode::Associated
+        {
+            list.push(*port);
         }
     }
 
@@ -376,20 +441,39 @@ pub fn domain_add_port(
     }?;
 
     let bf = hdl.bf_get();
-    if let Some(mc) = domain.ports.get(&port) {
-        if node_is_associated(bf.mcast_hdl, bf.dev_id, mc.node_hdl)? {
-            return Err(AsicError::Exists(format!(
-                "port {port} already in multicast domain {group_id}"
-            )));
-        }
-
-        return associate_node(
+    if let Some(node_hdl) = domain.ports.get(&port).map(|mc| mc.node_hdl) {
+        match retained_node_assoc(
             bf.mcast_hdl,
             bf.dev_id,
             domain.mgrp_hdl,
-            mc.node_hdl,
-            level_1_excl_id,
-        );
+            node_hdl,
+        )? {
+            RetainedNode::Associated => {
+                return Err(AsicError::Exists(format!(
+                    "port {port} already in multicast domain {group_id}"
+                )));
+            }
+            RetainedNode::Detached => {
+                return associate_node(
+                    bf.mcast_hdl,
+                    bf.dev_id,
+                    domain.mgrp_hdl,
+                    node_hdl,
+                    level_1_excl_id,
+                );
+            }
+            // The SDE may have reused this handle for another group.
+            RetainedNode::Gone => {
+                warn!(
+                    hdl.log,
+                    "dropping stale multicast node handle";
+                    "node_hdl" => format!("{node_hdl:#x}"),
+                    "domain" => group_id,
+                    "port" => port,
+                );
+                domain.ports.remove(&port);
+            }
+        }
     }
 
     destroy_detached_nodes(&hdl.log, &bf, domain);
@@ -427,18 +511,23 @@ pub fn domain_add_port(
                 Ok(()) | Err(AsicError::Missing(_)) => {}
                 Err(x) => {
                     let node_hdl = mc.node_hdl;
-                    let retained = match node_is_associated(
+                    let retained = match retained_node_assoc(
                         bf.mcast_hdl,
                         bf.dev_id,
+                        domain.mgrp_hdl,
                         node_hdl,
                     ) {
-                        Err(AsicError::Missing(_)) => "none",
+                        Ok(RetainedNode::Gone) => "none",
                         assoc => {
                             domain.ports.insert(port, mc);
                             match assoc {
-                                Ok(true) => "associated port",
-                                Ok(false) => "unassociated port",
-                                Err(_) => "port, association unknown",
+                                Ok(RetainedNode::Associated) => {
+                                    "associated port"
+                                }
+                                Ok(RetainedNode::Detached) => {
+                                    "unassociated port"
+                                }
+                                _ => "port, association unknown",
                             }
                         }
                     };

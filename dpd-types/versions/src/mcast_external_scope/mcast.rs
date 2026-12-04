@@ -23,9 +23,9 @@
 //! An address can be rejected for a variety of reasons: when it cannot name a
 //! group, when a router must not or should not forward it, or when it lies in
 //! Oxide's `ff04::/64` underlay subnet, which belongs to the internal multicast
-//! API. Everything else is game. An IANA allocation window, or a router's
-//! permission to drop based on IP address, does not make this address
-//! invalid at this layer.
+//! API. Any other multicast address is accepted; e.g., an IANA allocation
+//! window or a router's permission to drop based on IP address does not
+//! invalidate an address at this layer.
 //!
 //! IPv6 flags sit above the scope nibble as `|X|R|P|T|` ([RFC 7371] §4.2.1):
 //! T marks a transient address, P a prefix-based one, and R an embedded
@@ -151,6 +151,48 @@ use super::network::{NatTarget, Vni};
 #[serde(try_from = "IpAddr", into = "IpAddr")]
 pub struct ExternalMulticastIp(pub(crate) IpAddr);
 
+/// An [`ExternalMulticastIp`] split by address family, for exhaustive
+/// matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExternalMulticastIpFamily {
+    V4(ExternalMulticastIpv4),
+    V6(ExternalMulticastIpv6),
+}
+
+/// A validated IPv4 address for an external multicast group.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+)]
+#[serde(try_from = "Ipv4Addr", into = "Ipv4Addr")]
+pub struct ExternalMulticastIpv4(pub(crate) Ipv4Addr);
+
+/// A validated IPv6 address for an external multicast group.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+)]
+#[serde(try_from = "Ipv6Addr", into = "Ipv6Addr")]
+pub struct ExternalMulticastIpv6(pub(crate) Ipv6Addr);
+
 impl TryFrom<IpAddr> for ExternalMulticastIp {
     type Error = ExternalMulticastIpError;
 
@@ -162,6 +204,58 @@ impl TryFrom<IpAddr> for ExternalMulticastIp {
 impl From<ExternalMulticastIp> for IpAddr {
     fn from(addr: ExternalMulticastIp) -> Self {
         addr.0
+    }
+}
+
+impl TryFrom<Ipv4Addr> for ExternalMulticastIpv4 {
+    type Error = ExternalMulticastIpError;
+
+    fn try_from(addr: Ipv4Addr) -> Result<Self, Self::Error> {
+        Self::new(addr)
+    }
+}
+
+impl From<ExternalMulticastIpv4> for Ipv4Addr {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        addr.0
+    }
+}
+
+impl From<ExternalMulticastIpv4> for IpAddr {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        IpAddr::V4(addr.0)
+    }
+}
+
+impl From<ExternalMulticastIpv4> for ExternalMulticastIp {
+    fn from(addr: ExternalMulticastIpv4) -> Self {
+        Self::v4(addr)
+    }
+}
+
+impl TryFrom<Ipv6Addr> for ExternalMulticastIpv6 {
+    type Error = ExternalMulticastIpError;
+
+    fn try_from(addr: Ipv6Addr) -> Result<Self, Self::Error> {
+        Self::new(addr)
+    }
+}
+
+impl From<ExternalMulticastIpv6> for Ipv6Addr {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        addr.0
+    }
+}
+
+impl From<ExternalMulticastIpv6> for IpAddr {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        IpAddr::V6(addr.0)
+    }
+}
+
+impl From<ExternalMulticastIpv6> for ExternalMulticastIp {
+    fn from(addr: ExternalMulticastIpv6) -> Self {
+        Self::v6(addr)
     }
 }
 
@@ -308,8 +402,8 @@ const IPV6_SSM_RANGE_BEFORE_MCAST_EXTERNAL_SCOPE: Ipv6Net =
 
 // As of v14 (`OPENAPI_LINT`), `ff30::/12` is SSM. Reject the conversion if
 // v15 (`MCAST_EXTERNAL_SCOPE`) disagrees on whether the group is SSM.
-// v14 and earlier never reached legit racks, which means there was no existing
-// caller for this narrowing to break.
+// v14 and earlier never shipped to customer racks, which means there was no
+// existing caller for this narrowing to break.
 pub fn ensure_ssm_range_matches(
     addr: IpAddr,
 ) -> Result<(), MulticastGroupCreateExternalError> {
@@ -569,23 +663,24 @@ pub struct SsmMulticastIp(pub(crate) ExternalMulticastIp);
 
 /// A validated exact multicast source address.
 ///
-/// Sources must be unicast and use the same address family as the group. The
-/// rule set matches OPTE's source validator.
+/// Sources must be unicast and satisfy OPTE's source address rules.
+/// Request validation checks that each exact source and its group have the
+/// same address family.
 ///
 /// IPv4 loopback, broadcast, unspecified, link-local, and "this host on this
 /// network" (`0.0.0.0/8`, RFC 1122 §3.2.1.3) addresses are rejected as
 /// sources, as is the class E block (`240.0.0.0/4`), which RFC 1112 §4
 /// reserves and the IANA special-purpose registry (RFC 6890) marks as
-/// "Source: False". Shared address space (`100.64.0.0/10`, RFC 6598) is
-/// permitted because it can source traffic inside an operator network.
+/// "Source: False". A link-local source is not forwarded off-link
+/// (RFC 3927 §2.7), and a router SHOULD NOT forward a source on network 0
+/// (RFC 1812 §5.3.7); neither can match a source filter here. Shared address
+/// space (`100.64.0.0/10`, RFC 6598) is permitted because it can source
+/// traffic inside an operator network.
 ///
 /// IPv6 loopback, unspecified, link-local, IPv4-mapped (RFC 4291 §2.5.5.2),
 /// and IPv4-compatible (RFC 4291 §2.5.5.1) addresses are rejected as sources.
-/// A link-local source is never forwarded off-link (RFC 3927 §2.7, RFC 4291
-/// §2.5.6). `0.0.0.0/8` is marked as not forwardable in the IANA
-/// special-purpose registry (RFC 6890), and a router SHOULD NOT forward a
-/// source on network 0 (RFC 1812 §5.3.7). Neither could ever match a source
-/// filter.
+/// An IPv6 link-local source is not forwarded off-link either
+/// (RFC 4291 §2.5.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExactSource(pub(crate) IpAddr);
 
@@ -782,10 +877,10 @@ impl From<ExternalInternalForwarding> for InternalForwarding {
 /// or a mixture of `Any` and exact entries.
 ///
 /// A source of `Any` subsumes all exact source entries (related to the
-/// filter-mode merge rules of [RFC 3376] §3.2). Upon subsumption,
-/// every exact entry is validated first, then any-source constructs (mixed
-/// lists included) are canonicalized to an unrestricted filter
-/// at deserialization, and then exact-only lists are kept around.
+/// filter-mode merge rules of [RFC 3376] §3.2). Deserialization validates
+/// all exact source entries first. A list with an `Any` entry, mixed lists
+/// included, then becomes an unrestricted filter; an exact-only list remains
+/// as given.
 ///
 /// [RFC 1112]: https://www.rfc-editor.org/rfc/rfc1112.html
 /// [RFC 3376]: https://www.rfc-editor.org/rfc/rfc3376.html
@@ -1071,7 +1166,7 @@ impl From<MulticastGroupExternalResponse>
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MulticastGroupResponse {
-    /// An internal group on the underlay, with members.
+    /// An internal group on the underlay and its members, if it has any.
     Underlay(MulticastGroupUnderlayResponse),
     /// An external overlay group containing a NAT target and VLAN
     /// configuration, having no direct members.

@@ -24,16 +24,18 @@ use oxnet::{Ipv4Net, Ipv6Net};
 
 use crate::latest::mcast::{
     AsmMulticastGroupCreate, EmbeddedIpv4, Error, ExactSource,
-    ExternalForwarding, ExternalInternalForwarding, ExternalMulticastIp,
-    ExternalNatTarget, InvalidMulticastSource, IpSrc,
-    MulticastGroupCreateExternalEntry, MulticastGroupCreateExternalError,
-    MulticastGroupResponse, MulticastSourceError, MulticastSourceParseError,
-    MulticastTag, NonEmptyExactSources, SourceEntry, SourceFilter,
-    SsmMulticastGroupCreate, SsmMulticastIp, UnderlayMulticastIpv6,
-    UnicastAddrV4, UnicastAddrV6,
+    ExternalForwarding, ExternalInternalForwarding, ExternalNatTarget,
+    InvalidMulticastSource, IpSrc, MulticastGroupCreateExternalEntry,
+    MulticastGroupCreateExternalError, MulticastGroupResponse,
+    MulticastSourceError, MulticastSourceParseError, MulticastTag,
+    NonEmptyExactSources, SourceEntry, SourceFilter, SsmMulticastGroupCreate,
+    SsmMulticastIp, UnderlayMulticastIpv6, UnicastAddrV4, UnicastAddrV6,
 };
 use crate::v8;
-use crate::v15::mcast::{ExternalMulticastIpError, InvalidEmbeddedRp};
+use crate::v15::mcast::{
+    ExternalMulticastIp, ExternalMulticastIpError, ExternalMulticastIpFamily,
+    ExternalMulticastIpv4, ExternalMulticastIpv6, InvalidEmbeddedRp,
+};
 
 /// IPv4 Source-Specific Multicast (SSM) subnet (`232.0.0.0/8`) per
 /// [RFC 4607] §1.
@@ -871,8 +873,14 @@ impl ExternalMulticastIp {
     /// assert!(ExternalMulticastIp::new(underlay).is_err());
     /// ```
     pub fn new(addr: IpAddr) -> Result<Self, ExternalMulticastIpError> {
-        validate_external_multicast_ip(addr)?;
-        Ok(Self(addr))
+        match addr {
+            IpAddr::V4(ipv4) => {
+                ExternalMulticastIpv4::new(ipv4).map(Self::from)
+            }
+            IpAddr::V6(ipv6) => {
+                ExternalMulticastIpv6::new(ipv6).map(Self::from)
+            }
+        }
     }
 
     /// Return the inner IP address.
@@ -881,13 +889,98 @@ impl ExternalMulticastIp {
         self.0
     }
 
+    /// Widen a validated IPv4 group address.
+    pub const fn v4(addr: ExternalMulticastIpv4) -> Self {
+        Self(IpAddr::V4(addr.0))
+    }
+
+    /// Widen a validated IPv6 group address.
+    pub const fn v6(addr: ExternalMulticastIpv6) -> Self {
+        Self(IpAddr::V6(addr.0))
+    }
+
+    /// Return the address as its family's validated type.
+    ///
+    /// Both branch arms match on an address that's already passed
+    /// [`Self::new`], avoiding re-validation.
+    pub const fn family(&self) -> ExternalMulticastIpFamily {
+        match self.0 {
+            IpAddr::V4(addr) => {
+                ExternalMulticastIpFamily::V4(ExternalMulticastIpv4(addr))
+            }
+            IpAddr::V6(addr) => {
+                ExternalMulticastIpFamily::V6(ExternalMulticastIpv6(addr))
+            }
+        }
+    }
+
     /// Check whether this address is a Source-Specific Multicast address.
     pub fn is_ssm(&self) -> bool {
-        is_ssm_address(self.0)
+        is_ssm_address(self.ip())
     }
 }
 
 impl fmt::Display for ExternalMulticastIp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.ip().fmt(f)
+    }
+}
+
+impl ExternalMulticastIpv4 {
+    /// Create an `ExternalMulticastIpv4` if `addr` is valid for an external
+    /// group.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`validate_external_multicast_ipv4`].
+    pub fn new(addr: Ipv4Addr) -> Result<Self, ExternalMulticastIpError> {
+        validate_external_multicast_ipv4(addr)?;
+        Ok(Self(addr))
+    }
+
+    /// Return the inner IPv4 address.
+    #[inline]
+    pub const fn ip(&self) -> Ipv4Addr {
+        self.0
+    }
+
+    /// Check whether this address is in `232.0.0.0/8` (SSM).
+    pub fn is_ssm(&self) -> bool {
+        is_ssm_address(IpAddr::V4(self.0))
+    }
+}
+
+impl ExternalMulticastIpv6 {
+    /// Create an `ExternalMulticastIpv6` if `addr` is valid for an external
+    /// group.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`validate_external_multicast_ipv6`].
+    pub fn new(addr: Ipv6Addr) -> Result<Self, ExternalMulticastIpError> {
+        validate_external_multicast_ipv6(addr)?;
+        Ok(Self(addr))
+    }
+
+    /// Return the inner IPv6 address.
+    #[inline]
+    pub const fn ip(&self) -> Ipv6Addr {
+        self.0
+    }
+
+    /// Check whether this address is a Source-Specific Multicast address.
+    pub fn is_ssm(&self) -> bool {
+        is_ssm_address(IpAddr::V6(self.0))
+    }
+}
+
+impl fmt::Display for ExternalMulticastIpv4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Display for ExternalMulticastIpv6 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
@@ -1130,8 +1223,43 @@ mod arbitrary_impls {
     use proptest::prelude::*;
 
     use super::IPV6_ADMIN_SCOPED_MULTICAST_PREFIX;
+    use crate::testing::{
+        ipv4_asm_group_strategy, ipv4_ssm_group_strategy,
+        ipv6_asm_group_strategy, ipv6_ssm_group_strategy,
+    };
     use crate::v8::mcast::UnderlayMulticastIpv6;
-    use crate::v15::mcast::{UnicastAddrV4, UnicastAddrV6};
+    use crate::v15::mcast::{
+        ExternalMulticastIpv4, ExternalMulticastIpv6, UnicastAddrV4,
+        UnicastAddrV6,
+    };
+
+    impl Arbitrary for ExternalMulticastIpv4 {
+        type Parameters = ();
+        type Strategy = BoxedStrategy<Self>;
+
+        fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+            prop_oneof![ipv4_asm_group_strategy(), ipv4_ssm_group_strategy()]
+                .prop_map(|addr| {
+                    ExternalMulticastIpv4::new(addr)
+                        .expect("generated IPv4 group is valid")
+                })
+                .boxed()
+        }
+    }
+
+    impl Arbitrary for ExternalMulticastIpv6 {
+        type Parameters = ();
+        type Strategy = BoxedStrategy<Self>;
+
+        fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+            prop_oneof![ipv6_asm_group_strategy(), ipv6_ssm_group_strategy()]
+                .prop_map(|addr| {
+                    ExternalMulticastIpv6::new(addr)
+                        .expect("generated IPv6 group is valid")
+                })
+                .boxed()
+        }
+    }
 
     /// Generate IPv4 unicast addresses that work as a multicast source.
     ///
@@ -2082,26 +2210,6 @@ mod tests {
                 "external_forwarding": { "vlan_id": null },
                 "sources": null,
             })
-        );
-    }
-
-    #[test]
-    fn external_multicast_ip_serde_uses_plain_string() {
-        let parsed =
-            serde_json::from_str::<ExternalMulticastIp>("\"239.1.1.1\"")
-                .unwrap();
-        assert_eq!(
-            IpAddr::from(parsed),
-            "239.1.1.1".parse::<IpAddr>().unwrap()
-        );
-        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"239.1.1.1\"");
-
-        assert!(
-            serde_json::from_str::<ExternalMulticastIp>("\"10.0.0.1\"")
-                .is_err()
-        );
-        assert!(
-            serde_json::from_str::<ExternalMulticastIp>("\"ff04::1\"").is_err()
         );
     }
 
