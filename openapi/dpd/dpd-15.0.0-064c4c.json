@@ -8610,7 +8610,7 @@
         "description": "Unified response type for operations that return mixed group types.",
         "oneOf": [
           {
-            "description": "An internal group on the underlay, with members.",
+            "description": "An internal group on the underlay and its members, if it has any.",
             "type": "object",
             "properties": {
               "external_group_id": {

@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use proptest::prelude::*;
 
-use crate::latest::mcast::{
+use crate::impls::mcast::{
     IPV4_SSM_SUBNET, IPV6_ADMIN_SCOPED_MULTICAST_PREFIX, IPV6_SSM_SUBNETS,
     is_ssm_address, validate_external_multicast_ipv4,
     validate_external_multicast_ipv6,
