@@ -23,6 +23,7 @@ slog.workspace = true
 tabwriter.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 dpd-types-versions = { workspace = true, features = ["testing"] }

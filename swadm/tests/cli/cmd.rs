@@ -12,7 +12,6 @@
 //! They assume a test environment in which swadm can
 //! reach dpd and control it without interference.
 
-use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
@@ -65,12 +64,7 @@ pub fn swadm(input: impl AsRef<str>) -> Result<Output, self::Error> {
 pub fn swadm_exact(
     input: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<self::Output, self::Error> {
-    let host = std::env::var("DENDRITE_TEST_HOST")
-        .map(Cow::from)
-        .unwrap_or_else(|_| "[::1]".into());
-    let port = std::env::var("DENDRITE_TEST_PORT")
-        .map(Cow::from)
-        .unwrap_or_else(|_| common::DEFAULT_DPD_PORT.to_string().into());
+    let (host, port) = self::dpd_endpoint();
 
     // CI exports RUST_BACKTRACE=1, which forces anyhow to append a "Stack
     // backtrace:" section to every error swadm prints, and stderr would
@@ -93,6 +87,15 @@ pub fn swadm_exact(
     }
 
     Ok(Output::Stdout(std::str::from_utf8(&output.stdout)?.into()))
+}
+
+/// The dpd host and port that the tests target.
+pub fn dpd_endpoint() -> (String, String) {
+    let host = std::env::var("DENDRITE_TEST_HOST")
+        .unwrap_or_else(|_| "[::1]".to_string());
+    let port = std::env::var("DENDRITE_TEST_PORT")
+        .unwrap_or_else(|_| common::DEFAULT_DPD_PORT.to_string());
+    (host, port)
 }
 
 /// Wraps [`retry_with`] with sensible default sleep and timeout.
@@ -174,6 +177,15 @@ pub mod re {
     pub static GROUP_ID: LazyLock<Pattern> = LazyLock::new(|| {
         Regex::new(
             r"(?m)^(?:(?:External|Underlay) group ID: +(\d+)$|\S+ +(?:external|underlay) +(\d+|-) +(\d+|-) )",
+        )
+        .unwrap()
+        .into()
+    });
+
+    /// A UUID (like the one in a `cli-{uuid}` pair tag).
+    pub static UUID: LazyLock<Pattern> = LazyLock::new(|| {
+        Regex::new(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
         )
         .unwrap()
         .into()

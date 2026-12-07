@@ -27,6 +27,7 @@ use packet::udp;
 use crate::integration_tests::common;
 use crate::integration_tests::common::PktCallbacks;
 use crate::integration_tests::common::prelude::*;
+use crate::integration_tests::counters;
 use crate::integration_tests::counters::check_counter_incremented;
 
 use futures::TryStreamExt;
@@ -822,4 +823,109 @@ async fn test_ingress_ipv6_tcp() -> TestResult {
 async fn test_ingress_ipv6_icmp() -> TestResult {
     let switch = &*get_switch().await;
     test_ingress_ipv6(switch, L4Protocol::Icmp).await
+}
+
+/// Outer IPv4 fragments are dropped everywhere, including
+/// before NAT encapsulation.
+#[tokio::test]
+#[ignore]
+async fn encap_drops_first_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut test = NatTest::ingress_ipv4();
+    test.ctrl.modify_pkt = PktCallbacks::first_fragment;
+    test.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    test.create_ipv4_nat(switch).await?;
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::test_nat_ingress(switch, &test).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Test above but for subsequent fragments.
+#[tokio::test]
+#[ignore]
+async fn encap_drops_last_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut test = NatTest::ingress_ipv4();
+    test.ctrl.modify_pkt = PktCallbacks::last_fragment;
+    test.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    test.create_ipv4_nat(switch).await?;
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::test_nat_ingress(switch, &test).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Egressing fragments are dropped.
+#[tokio::test]
+#[ignore]
+async fn decap_drops_first_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut test = NatTest::egress_ipv4();
+    test.uplink_port_registered = true;
+    test.ctrl.modify_pkt = PktCallbacks::first_fragment;
+    test.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("nat_header_error", None).await?;
+
+    self::test_nat_egress(switch, &test, None, None).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "nat_header_error",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Test above but for a non-first fragment.
+#[tokio::test]
+#[ignore]
+async fn decap_drops_last_ipv4_fragment() -> anyhow::Result<()> {
+    let switch = &*get_switch().await;
+    let mut test = NatTest::egress_ipv4();
+    test.uplink_port_registered = true;
+    test.ctrl.modify_pkt = PktCallbacks::last_fragment;
+    test.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("nat_header_error", None).await?;
+
+    self::test_nat_egress(switch, &test, None, None).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "nat_header_error",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
 }
