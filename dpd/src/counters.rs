@@ -201,6 +201,7 @@ enum DropReason {
     GeneveOptionUnknown,
     DropSctp,
     MulticastTtlExceeded,
+    Ipv4Fragment,
 }
 
 impl TryFrom<u8> for DropReason {
@@ -237,6 +238,7 @@ impl TryFrom<u8> for DropReason {
             26 => Ok(DropReason::GeneveOptionUnknown),
             27 => Ok(DropReason::DropSctp),
             28 => Ok(DropReason::MulticastTtlExceeded),
+            29 => Ok(DropReason::Ipv4Fragment),
             x => Err(format!("Unrecognized drop reason: {x}")),
         }
     }
@@ -287,6 +289,7 @@ fn reason_label(ctr: u8) -> Result<Option<String>, String> {
         DropReason::MulticastTtlExceeded => {
             "multicast_ttl_exceeded".to_string()
         }
+        DropReason::Ipv4Fragment => "ipv4_fragment".to_string(),
     };
     Ok(Some(label))
 }

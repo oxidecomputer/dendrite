@@ -28,6 +28,7 @@ use packet::arp;
 use packet::eth;
 use packet::icmp;
 use packet::ipv4;
+use packet::ipv4::Ipv4Hdr;
 use packet::ipv6;
 use packet::sidecar;
 use packet::{Endpoint, L4Endpoint};
@@ -1554,6 +1555,50 @@ pub struct PktCallbacks {
 impl Default for PktCallbacks {
     fn default() -> Self {
         Self { modify_pkt: |_| Ok(()), modify_exchange: |_, _| Ok(()) }
+    }
+}
+
+impl PktCallbacks {
+    /// Drains the response vec. The packet should be dropped.
+    pub fn no_response(
+        _sent: &mut Vec<TestPacket>,
+        expected: &mut Vec<TestPacket>,
+    ) -> anyhow::Result<()> {
+        expected.clear();
+        Ok(())
+    }
+
+    /// Updates the given IPv4 packet to MF == 1.
+    pub fn first_fragment(pkt: &mut Packet) -> anyhow::Result<()> {
+        let hdr = pkt
+            .hdrs
+            .ipv4_hdr
+            .as_mut()
+            .ok_or_else(|| anyhow!("Expected an IPv4 header"))?;
+        hdr.ipv4_mf = true;
+        hdr.ipv4_df = false;
+        hdr.ipv4_frag_offset = 0;
+        Ipv4Hdr::update_checksum(pkt);
+        Ok(())
+    }
+
+    /// Sets a nonzero fragment offset with MF == 0.
+    pub fn last_fragment(pkt: &mut Packet) -> anyhow::Result<()> {
+        // Maximum offset
+        let frag_offset = 0b0001_1111_1111_1111u16;
+
+        // Leave the L4 header in to exercise parsing, but in this case
+        // the L4 header's bytes are actually part of the payload.
+        let hdr = pkt
+            .hdrs
+            .ipv4_hdr
+            .as_mut()
+            .ok_or_else(|| anyhow!("Expected an IPv4 header"))?;
+        hdr.ipv4_mf = false;
+        hdr.ipv4_df = false;
+        hdr.ipv4_frag_offset = frag_offset;
+        Ipv4Hdr::update_checksum(pkt);
+        Ok(())
     }
 }
 
