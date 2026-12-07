@@ -30,12 +30,18 @@ const UNDERLAY_IPV6_SPARE: Ipv6Addr =
     Ipv6Addr::new(0xff04, 0, 0, 0, 0, 0, 0x5ad, 3);
 const UNDERLAY_IPV6_DEFAULT_TAG: Ipv6Addr =
     Ipv6Addr::new(0xff04, 0, 0, 0, 0, 0, 0x5ad, 4);
+const UNDERLAY_IPV6_MIXED_TAG: Ipv6Addr =
+    Ipv6Addr::new(0xff04, 0, 0, 0, 0, 0, 0x5ad, 5);
+
+const OTHER_TAG: &str = "swadm_multicast_other";
+const PAIR_TAG: &str = "cli-00000000-0000-4000-8000-000000000000";
+const EXT_IPV4_MIXED_TAG: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 52);
 
 const MEMBER_LINK: &str = "int0/0";
 const INNER_MAC: &str = "11:22:33:44:55:66";
 
-/// Delete this test's set of groups, and then (re-)create them with
-/// `swadm multicast add`.
+/// Delete the test groups, then (re-)create the two external groups and their
+/// underlay groups with `swadm multicast add`.
 ///
 /// Members here keep to a fixed link so that the rendered
 /// `port/link(direction)` remains stable across runs. Each external group
@@ -73,10 +79,17 @@ fn delete_groups() {
     let _ = cmd::swadm(format!(
         "multicast del {UNDERLAY_IPV6_DEFAULT_TAG} --underlay-only"
     ));
+    let _ = cmd::swadm(format!("multicast del {EXT_IPV4_DEFAULT_TAG} -t cli"));
+    let _ = cmd::swadm(format!(
+        "multicast del {UNDERLAY_IPV6_DEFAULT_TAG} --underlay-only -t cli"
+    ));
     for group in [UNDERLAY_IPV6, UNDERLAY_IPV6_EMPTY, UNDERLAY_IPV6_SPARE] {
         let _ = cmd::swadm(format!(
             "multicast del {group} --underlay-only -t {TEST_TAG}"
         ));
+    }
+    if let Ok((rt, client)) = test_dpd() {
+        rt.block_on(delete_mixed_tag_groups(&client));
     }
 }
 
@@ -307,6 +320,7 @@ fn multicast_add_del_default_tag() -> anyhow::Result<()> {
     ))?;
     cmd::swadm(format!("multicast get {EXT_IPV4_DEFAULT_TAG}"))?
         .mask(&*cmd::re::GROUP_ID)
+        .strip(&*cmd::re::UUID)
         .try_expectorate("multicast_get_default_tag.txt")?;
 
     cmd::swadm(format!("multicast del {EXT_IPV4_DEFAULT_TAG}"))?;
@@ -314,9 +328,116 @@ fn multicast_add_del_default_tag() -> anyhow::Result<()> {
         IpAddr::V4(EXT_IPV4_DEFAULT_TAG),
         IpAddr::V6(UNDERLAY_IPV6_DEFAULT_TAG),
     ] {
-        cmd::swadm(format!("multicast get {group}"))
+        let err = cmd::swadm(format!("multicast get {group}"))
             .expect_err("del without -t should remove both groups");
+        let out = cmd::Output::try_from(err)?;
+        assert!(
+            out.as_ref().contains("status: 404 Not Found"),
+            "{group}: {}",
+            out.as_ref()
+        );
     }
 
+    Ok(())
+}
+
+fn test_dpd() -> anyhow::Result<(tokio::runtime::Runtime, dpd_client::Client)> {
+    let (host, port) = cmd::dpd_endpoint();
+    let client = dpd_client::Client::new(
+        &format!("http://{host}:{port}"),
+        dpd_client::ClientState {
+            tag: OTHER_TAG.to_string(),
+            log: slog::Logger::root(slog::Discard, slog::o!()),
+        },
+    )?;
+    Ok((tokio::runtime::Runtime::new()?, client))
+}
+
+async fn create_mixed_tag_groups(
+    client: &dpd_client::Client,
+    external_tag: &str,
+) -> anyhow::Result<()> {
+    use dpd_client::types;
+    use dpd_types::mcast::{ExternalMulticastIp, UnderlayMulticastIpv6};
+
+    let underlay = UnderlayMulticastIpv6::new(UNDERLAY_IPV6_MIXED_TAG)?;
+    client
+        .multicast_group_create_underlay(
+            &types::MulticastGroupCreateUnderlayEntry {
+                group_ip: underlay,
+                tag: Some(OTHER_TAG.to_string()),
+                members: vec![],
+            },
+        )
+        .await?;
+    client
+        .multicast_group_create_external(
+            &types::MulticastGroupCreateExternalEntry {
+                group_ip: ExternalMulticastIp::new(IpAddr::V4(
+                    EXT_IPV4_MIXED_TAG,
+                ))?,
+                tag: Some(external_tag.to_string()),
+                internal_forwarding: types::ExternalInternalForwarding {
+                    nat_target: types::ExternalNatTarget {
+                        internal_ip: underlay,
+                        inner_mac: INNER_MAC
+                            .parse::<common::network::MacAddr>()?
+                            .into(),
+                        vni: common::network::Vni::new(EXT_VNI)?,
+                    },
+                },
+                external_forwarding: types::ExternalForwarding {
+                    vlan_id: None,
+                },
+                sources: None,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+async fn delete_mixed_tag_groups(client: &dpd_client::Client) {
+    for (group, tag) in [
+        (IpAddr::V4(EXT_IPV4_MIXED_TAG), TEST_TAG),
+        (IpAddr::V4(EXT_IPV4_MIXED_TAG), PAIR_TAG),
+        (IpAddr::V6(UNDERLAY_IPV6_MIXED_TAG), OTHER_TAG),
+    ] {
+        let tag = tag.parse().expect("test tags are valid");
+        let _ = client.multicast_group_delete(&group, &tag).await;
+    }
+}
+
+#[test]
+#[serial]
+#[ignore]
+fn multicast_del_rejects_underlay_tag_mismatch() -> anyhow::Result<()> {
+    let (rt, client) = test_dpd()?;
+
+    for (external_tag, del) in [
+        (TEST_TAG, format!("multicast del {EXT_IPV4_MIXED_TAG} -t {TEST_TAG}")),
+        (PAIR_TAG, format!("multicast del {EXT_IPV4_MIXED_TAG}")),
+    ] {
+        rt.block_on(delete_mixed_tag_groups(&client));
+        rt.block_on(create_mixed_tag_groups(&client, external_tag))?;
+
+        let err = cmd::swadm(&del)
+            .expect_err("an underlay tag mismatch should prevent deletion");
+        let out = cmd::Output::try_from(err)?;
+        assert!(
+            out.as_ref().contains("tag mismatch for underlay multicast group"),
+            "{del}: {}",
+            out.as_ref()
+        );
+
+        for group in [
+            IpAddr::V4(EXT_IPV4_MIXED_TAG),
+            IpAddr::V6(UNDERLAY_IPV6_MIXED_TAG),
+        ] {
+            cmd::swadm(format!("multicast get {group}"))
+                .with_context(|| format!("{group} should survive `{del}`"))?;
+        }
+    }
+
+    rt.block_on(delete_mixed_tag_groups(&client));
     Ok(())
 }

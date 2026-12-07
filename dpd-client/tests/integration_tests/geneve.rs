@@ -12,6 +12,7 @@ use packet::Packet;
 use packet::eth;
 
 use crate::integration_tests::common;
+use crate::integration_tests::common::PktCallbacks;
 use crate::integration_tests::common::prelude::*;
 
 // Build a UDP packet with a Geneve payload.  Because it isn't addressed to a
@@ -21,6 +22,24 @@ use crate::integration_tests::common::prelude::*;
 async fn test_geneve() -> TestResult {
     let switch = &*get_switch().await;
     test_geneve_impl(switch, |_| Ok(())).await
+}
+
+/// Encapsulated IPv4 fragments are forwarded without complaint.
+///
+/// OPTE doesn't currently support this, but sidecar has no issue with it.
+#[tokio::test]
+#[ignore]
+async fn test_geneve_first_ipv4_fragment() -> TestResult {
+    let switch = &*get_switch().await;
+    self::test_geneve_impl(switch, PktCallbacks::first_fragment).await
+}
+
+/// Test above but for a later fragment.
+#[tokio::test]
+#[ignore]
+async fn test_geneve_last_ipv4_fragment() -> TestResult {
+    let switch = &*get_switch().await;
+    self::test_geneve_impl(switch, PktCallbacks::last_fragment).await
 }
 
 /// Runs a packet test between VPC peers.
