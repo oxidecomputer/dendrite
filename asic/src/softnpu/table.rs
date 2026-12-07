@@ -14,6 +14,7 @@ use aal::{
     ActionParse, AsicError, AsicResult, CounterData, MatchEntryField,
     MatchEntryValue, MatchParse, TableOps, ValueTypes,
 };
+use common::network::Vni;
 use common::table::TableType;
 
 /// Represents a handle to a SoftNPU ASIC table.
@@ -564,7 +565,7 @@ impl TableOps<Handle> for Table {
             }
             (TableType::McastEgressDecapPorts, "set_decap_ports_and_vlan") => {
                 let mut params = pack_decap_bitmap(&action_data, &name)?;
-                let vlan_id = arg_u16(&action_data, &name, "vlan_id")?;
+                let vlan_id = arg_vlan(&action_data, &name, "vlan_id")?;
                 params.extend_from_slice(&vlan_id.to_le_bytes());
                 ("set_decap_ports_and_vlan", params)
             }
@@ -687,7 +688,7 @@ fn forward_to_sled_params(
     }
 
     let target = arg_ptr(&action_data, name, "target")?;
-    let vni = arg_u64(&action_data, name, "vni")?;
+    let vni = arg_vni(&action_data, name, "vni")?;
     let mac = arg_u64(&action_data, name, "inner_mac")?;
 
     let Some(start) = target.len().checked_sub(16) else {
@@ -701,7 +702,7 @@ fn forward_to_sled_params(
     let mut target_bytes = target[start..].to_vec();
     target_bytes.reverse();
     params.extend_from_slice(&target_bytes);
-    params.extend_from_slice(&vni.to_le_bytes()[0..3]);
+    params.extend_from_slice(&vni.as_u32().to_le_bytes()[0..3]);
     params.extend_from_slice(&mac.to_le_bytes()[0..6]);
     Ok(("forward_to_sled", params))
 }
@@ -744,6 +745,31 @@ fn arg_u16(
     let v = arg_u64(action_data, action, arg_name)?;
     u16::try_from(v).map_err(|_| {
         AsicError::Internal(format!("{action}: {arg_name} {v} exceeds u16"))
+    })
+}
+
+fn arg_vlan(
+    action_data: &aal::ActionData,
+    action: &str,
+    arg_name: &str,
+) -> AsicResult<u16> {
+    let v = arg_u16(action_data, action, arg_name)?;
+    common::network::validate_vlan(v).map_err(|e| {
+        AsicError::Internal(format!("{action}: {arg_name}: {e}"))
+    })?;
+    Ok(v)
+}
+
+fn arg_vni(
+    action_data: &aal::ActionData,
+    action: &str,
+    arg_name: &str,
+) -> AsicResult<Vni> {
+    let v = arg_u64(action_data, action, arg_name)?;
+    u32::try_from(v).ok().and_then(|v| Vni::new(v).ok()).ok_or_else(|| {
+        AsicError::Internal(format!(
+            "{action}: {arg_name} {v} exceeds the 24-bit VNI range"
+        ))
     })
 }
 
@@ -1064,6 +1090,40 @@ mod tests {
                 .map(|(name, chunk)| (name, ValueTypes::U64(chunk)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn vlan_arg_rejects_out_of_range() {
+        let vlan = |v| action("a", vec![("vlan_id", ValueTypes::U64(v))]);
+        assert_eq!(arg_vlan(&vlan(1), "a", "vlan_id").unwrap(), 1);
+        assert_eq!(arg_vlan(&vlan(4094), "a", "vlan_id").unwrap(), 4094);
+        for v in [0, 4095, 0x1_0000] {
+            assert!(
+                matches!(
+                    arg_vlan(&vlan(v), "a", "vlan_id"),
+                    Err(AsicError::Internal(_))
+                ),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn vni_arg_rejects_out_of_range() {
+        let vni = |v| action("a", vec![("vni", ValueTypes::U64(v))]);
+        assert_eq!(
+            arg_vni(&vni(0xFF_FFFF), "a", "vni").unwrap().as_u32(),
+            0xFF_FFFF
+        );
+        for v in [0x100_0000, u64::from(u32::MAX) + 1] {
+            assert!(
+                matches!(
+                    arg_vni(&vni(v), "a", "vni"),
+                    Err(AsicError::Internal(_))
+                ),
+                "{v:#x}"
+            );
+        }
     }
 
     #[test]
