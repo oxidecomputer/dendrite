@@ -73,7 +73,7 @@ impl TryFrom<v1::mcast::AdminScopedIpv6> for UnderlayMulticastIpv6 {
     }
 }
 
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error(
         "Address {0} is not in underlay multicast subnet (must be ff04::/64)"
@@ -82,6 +82,8 @@ pub enum Error {
     #[error("Invalid IPv6 address '{0}': {1}")]
     InvalidIpv6Address(String, std::net::AddrParseError),
 }
+
+pub use Error as UnderlayMulticastError;
 
 /// A multicast group configuration for POST requests for internal (to the rack)
 /// groups.

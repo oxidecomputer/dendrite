@@ -31,6 +31,7 @@ use signal_hook_tokio::Signals;
 use slog::debug;
 use slog::error;
 use slog::info;
+use slog::warn;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::Duration;
 use tokio::time::sleep;
@@ -346,6 +347,16 @@ impl Switch {
         key: &M,
         data: &A,
     ) -> DpdResult<()> {
+        self.try_table_entry_add(table_type, key, data)
+            .inspect_err(|e| self.log_entry_conflict("add", table_type, key, e))
+    }
+
+    fn try_table_entry_add<M: MatchParse + Hash, A: ActionParse>(
+        &self,
+        table_type: TableType,
+        key: &M,
+        data: &A,
+    ) -> DpdResult<()> {
         let mut t = self.table_get(table_type)?;
         t.entry_add(&self.asic_hdl, key, data).map_err(|e| {
             debug!(
@@ -363,6 +374,17 @@ impl Switch {
         key: &M,
         data: &A,
     ) -> DpdResult<()> {
+        self.try_table_entry_update(table_type, key, data).inspect_err(|e| {
+            self.log_entry_conflict("update", table_type, key, e)
+        })
+    }
+
+    fn try_table_entry_update<M: MatchParse + Hash, A: ActionParse>(
+        &self,
+        table_type: TableType,
+        key: &M,
+        data: &A,
+    ) -> DpdResult<()> {
         let mut t = self.table_get(table_type)?;
         t.entry_update(&self.asic_hdl, key, data).map_err(|e| {
             debug!(
@@ -373,20 +395,110 @@ impl Switch {
         })
     }
 
+    /// Log an `Exists` or `Missing` error report from
+    /// [`Self::table_entry_add`], [`Self::table_entry_update`], or
+    /// [`Self::table_entry_del`].
+    ///
+    /// Callers reach these functions only after soft state has validated the
+    /// change, which means that conflict here demonstrates disagreement between
+    /// dpd's soft state and the ASIC tables themselves.
+    fn log_entry_conflict<M: MatchParse>(
+        &self,
+        op: &str,
+        table_type: TableType,
+        key: &M,
+        e: &DpdError,
+    ) {
+        if let DpdError::Switch(AsicError::Exists(_) | AsicError::Missing(_)) =
+            e
+        {
+            error!(
+                self.log,
+                "failed to {op} table entry";
+                "table" => %table_type,
+                "key" => ?MatchParse::key_values(key),
+                "error" => ?e,
+            );
+        }
+    }
+
+    /// Insert an entry or update an existing one.
+    ///
+    /// If a full table or an unavailable count blocks the insert, dpd
+    /// falls back to an in-place update. Updating an entry keeps the
+    /// count unchanged.
+    ///
+    /// Returns the original insert error if the fallback finds no entry.
+    pub fn table_entry_set<M: MatchParse + Hash, A: ActionParse>(
+        &self,
+        table_type: TableType,
+        key: &M,
+        data: &A,
+    ) -> DpdResult<()> {
+        match self.try_table_entry_add(table_type, key, data) {
+            Err(DpdError::Switch(aal::AsicError::Exists(_))) => {
+                self.try_table_entry_update(table_type, key, data)
+            }
+            Err(
+                full @ (DpdError::TableFull(_)
+                | DpdError::TableCountUnavailable { .. }),
+            ) => match self.try_table_entry_update(table_type, key, data) {
+                Err(DpdError::Switch(aal::AsicError::Missing(_))) => Err(full),
+                res => res,
+            },
+            other => other,
+        }
+    }
+
     /// Delete a single table entry.
     pub fn table_entry_del<M: MatchParse + Hash>(
         &self,
         table_type: TableType,
         key: &M,
     ) -> DpdResult<()> {
-        let mut t = self.table_get(table_type)?;
-        t.entry_del(&self.asic_hdl, key).map_err(|e| {
-            debug!(
-                self.log,
-                "failed to delete entry from {:?}: {:?}", table_type, e
-            );
-            e
+        self.try_table_entry_del(table_type, key).inspect_err(|e| {
+            self.log_entry_conflict("delete", table_type, key, e)
         })
+    }
+
+    fn try_table_entry_del<M: MatchParse + Hash>(
+        &self,
+        table_type: TableType,
+        key: &M,
+    ) -> DpdResult<()> {
+        let mut t = self.table_get(table_type)?;
+        let untracked = t.usage.occupancy == 0;
+
+        t.entry_del(&self.asic_hdl, key)
+            .inspect(|()| {
+                if untracked {
+                    warn!(
+                        self.log,
+                        "deleted entry from table with no tracked entries";
+                        "table" => %table_type,
+                    );
+                }
+            })
+            .map_err(|e| {
+                debug!(
+                    self.log,
+                    "failed to delete entry from {table_type:?}: {e:?}"
+                );
+                e
+            })
+    }
+
+    /// A variant of [`Self::table_entry_del`] that returns a successful
+    /// result if the deleted resource already does not exist.
+    pub fn table_entry_clear<M: MatchParse + Hash>(
+        &self,
+        table_type: TableType,
+        key: &M,
+    ) -> DpdResult<()> {
+        match self.try_table_entry_del(table_type, key) {
+            Err(DpdError::Switch(aal::AsicError::Missing(_))) => Ok(()),
+            other => other,
+        }
     }
 
     /// Fetch all of the entries in a P4 table and return them

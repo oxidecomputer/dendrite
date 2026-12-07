@@ -4,7 +4,8 @@
 //
 // Copyright 2026 Oxide Computer Company
 
-use crate::latest::nat::{Ipv4Nat, Ipv6Nat};
+use crate::latest::nat::IpNat;
+use crate::v1::nat::{Ipv4Nat, Ipv6Nat};
 
 impl PartialEq for Ipv6Nat {
     fn eq(&self, other: &Self) -> bool {
@@ -15,6 +16,14 @@ impl PartialEq for Ipv6Nat {
 }
 
 impl PartialEq for Ipv4Nat {
+    fn eq(&self, other: &Self) -> bool {
+        self.external == other.external
+            && self.low == other.low
+            && self.high == other.high
+    }
+}
+
+impl<T: PartialEq> PartialEq for IpNat<T> {
     fn eq(&self, other: &Self) -> bool {
         self.external == other.external
             && self.low == other.low

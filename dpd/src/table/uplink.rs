@@ -11,7 +11,8 @@ use slog::{error, info};
 
 use crate::Switch;
 use crate::table::*;
-use aal::{ActionParse, MatchParse};
+use crate::types::{DpdError, after_unwind};
+use aal::{ActionParse, AsicError, MatchParse};
 use aal_macros::*;
 
 #[derive(MatchParse, Debug, Hash)]
@@ -55,16 +56,20 @@ fn set_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
     }
 }
 
-fn clear_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
+fn delete_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
     let match_key = IngressMatchKey { in_port: port };
 
-    match s.table_entry_del(TableType::UplinkIngress, &match_key) {
+    match s.try_table_entry_del(TableType::UplinkIngress, &match_key) {
         Ok(_) => {
-            info!(s.log, "cleared uplink on {}", port);
+            info!(s.log, "deleted uplink ingress entry on {port}");
             Ok(())
         }
+        Err(e @ DpdError::Switch(AsicError::Missing(_))) => Err(e),
         Err(e) => {
-            error!(s.log, "clear uplink on {} failed: {:?}", port, e);
+            error!(
+                s.log,
+                "delete uplink ingress entry on {port} failed: {e:?}"
+            );
             Err(e)
         }
     }
@@ -87,18 +92,21 @@ pub fn uplink_set(s: &Switch, port: u16) -> DpdResult<()> {
                 s.log,
                 "set guest_traffic_allowed on {} failed: {:?}", port, e
             );
-            let _ = clear_ingress_uplink(s, port);
-            Err(e)
+            Err(after_unwind(e, delete_ingress_uplink(s, port)))
         }
     }
 }
 
 /// Remove an entry from the uplink tables.
 pub fn uplink_clear(s: &Switch, port: u16) -> DpdResult<()> {
-    clear_ingress_uplink(s, port)?;
+    let ingress_cleared = match delete_ingress_uplink(s, port) {
+        Ok(()) => true,
+        Err(DpdError::Switch(AsicError::Missing(_))) => false,
+        Err(e) => return Err(e),
+    };
 
     let match_key = EgressMatchKey { out_port: port };
-    match s.table_entry_del(TableType::UplinkEgress, &match_key) {
+    match s.table_entry_clear(TableType::UplinkEgress, &match_key) {
         Ok(_) => {
             info!(s.log, "cleared guest_traffic_allowed on {}", port);
             Ok(())
@@ -108,8 +116,12 @@ pub fn uplink_clear(s: &Switch, port: u16) -> DpdResult<()> {
                 s.log,
                 "clear guest_traffic_allowed on {} failed: {:?}", port, e
             );
-            set_ingress_uplink(s, port)?;
-            Err(e)
+
+            if ingress_cleared {
+                Err(after_unwind(e, set_ingress_uplink(s, port)))
+            } else {
+                Err(e)
+            }
         }
     }
 }

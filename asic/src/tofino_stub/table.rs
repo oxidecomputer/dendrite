@@ -69,6 +69,10 @@ impl TableOps<StubHandle> for Table {
         self.info.size
     }
 
+    fn occupancy(&self, _hdl: &StubHandle) -> AsicResult<u32> {
+        Err(AsicError::OperationUnsupported)
+    }
+
     fn clear(&self, _hdl: &StubHandle) -> AsicResult<()> {
         Ok(())
     }
@@ -104,7 +108,7 @@ impl TableOps<StubHandle> for Table {
         _s: &StubHandle,
         _from_hardware: bool,
     ) -> AsicResult<Vec<(M, A)>> {
-        Err(AsicError::OperationUnsupported)
+        Ok(Vec::new())
     }
 
     fn get_counters<M: MatchParse>(

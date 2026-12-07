@@ -7,9 +7,11 @@
 //! DPD endpoint definitions.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use dpd_types_versions::{latest, v1, v3, v4, v6, v7, v8, v9, v12, v13};
+use dpd_types_versions::{
+    latest, v1, v3, v4, v6, v7, v8, v9, v12, v13, v14, v15,
+};
 use dropshot::{
     EmptyScanParams, HttpError, HttpResponseCreated, HttpResponseDeleted,
     HttpResponseOk, HttpResponseUpdatedNoContent, PaginationParams, Path,
@@ -29,6 +31,7 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
+    (15, MCAST_EXTERNAL_SCOPE),
     (14, OPENAPI_LINT),
     (13, ALLOW_DDM_TRAFFIC),
     (12, PRBS_ERROR_TRACKING),
@@ -1637,12 +1640,51 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/nat/ipv6/{ipv6}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn nat_ipv6_list(
         rqctx: RequestContext<Self::Context>,
         path: Path<latest::nat::NatIpv6Path>,
         query: Query<PaginationParams<EmptyScanParams, latest::nat::NatToken>>,
-    ) -> Result<HttpResponseOk<ResultsPage<latest::nat::Ipv6Nat>>, HttpError>;
+    ) -> Result<
+        HttpResponseOk<ResultsPage<latest::nat::IpNat<Ipv6Addr>>>,
+        HttpError,
+    >;
+
+    /**
+     * Get all of the external->internal NAT mappings for a given address.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/nat/ipv6/{ipv6}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv6_list",
+    }]
+    async fn nat_ipv6_list_v1(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v1::nat::NatIpv6Path>,
+        query: Query<PaginationParams<EmptyScanParams, v1::nat::NatToken>>,
+    ) -> Result<HttpResponseOk<ResultsPage<v1::nat::Ipv6Nat>>, HttpError> {
+        let HttpResponseOk(page) =
+            Self::nat_ipv6_list(rqctx, path, query).await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * Get the NAT mapping for an external IPv6 address and starting L3 port.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/nat/ipv6/{ipv6}/{low}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn nat_ipv6_get(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::nat::NatIpv6PortPath>,
+    ) -> Result<HttpResponseOk<latest::network::NatTarget>, HttpError>;
 
     /**
      * Get the external->internal NAT mapping for the given address and starting L3
@@ -1651,11 +1693,38 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/nat/ipv6/{ipv6}/{low}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv6_get",
     }]
-    async fn nat_ipv6_get(
+    async fn nat_ipv6_get_v1(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::nat::NatIpv6PortPath>,
-    ) -> Result<HttpResponseOk<latest::network::NatTarget>, HttpError>;
+        path: Path<v1::nat::NatIpv6PortPath>,
+    ) -> Result<HttpResponseOk<v1::network::NatTarget>, HttpError> {
+        Self::nat_ipv6_get(rqctx, path).await.map(|resp| resp.map(Into::into))
+    }
+
+    /**
+     * Add a NAT mapping for an external IPv6 address and L3 port range.
+     *
+     * This maps an external IPv6 address and L3 port range to:
+     *  - A gimlet's IPv6 address
+     *  - A gimlet's MAC address
+     *  - A Geneve VNI
+     *
+     * These identify the gimlet on which a guest is running, and give OPTE the
+     * information it needs to identify the guest VM that uses the external IPv6
+     * and port range when making connections outside of an Oxide rack.
+     */
+    #[endpoint {
+        method = PUT,
+        path = "/nat/ipv6/{ipv6}/{low}/{high}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn nat_ipv6_create(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::nat::NatIpv6RangePath>,
+        target: TypedBody<latest::network::NatTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     /**
      * Add an external->internal NAT mapping for the given address and L3 port
@@ -1672,13 +1741,17 @@ pub trait DpdApi {
      */
     #[endpoint {
         method = PUT,
-        path = "/nat/ipv6/{ipv6}/{low}/{high}"
+        path = "/nat/ipv6/{ipv6}/{low}/{high}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv6_create",
     }]
-    async fn nat_ipv6_create(
+    async fn nat_ipv6_create_v1(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::nat::NatIpv6RangePath>,
-        target: TypedBody<latest::network::NatTarget>,
-    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+        path: Path<v1::nat::NatIpv6RangePath>,
+        target: TypedBody<v1::network::NatTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        Self::nat_ipv6_create(rqctx, path, target.map(Into::into)).await
+    }
 
     /**
      * Delete the NAT mapping for an IPv6 address and starting L3 port.
@@ -1745,12 +1818,51 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/nat/ipv4/{ipv4}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn nat_ipv4_list(
         rqctx: RequestContext<Self::Context>,
         path: Path<latest::nat::NatIpv4Path>,
         query: Query<PaginationParams<EmptyScanParams, latest::nat::NatToken>>,
-    ) -> Result<HttpResponseOk<ResultsPage<latest::nat::Ipv4Nat>>, HttpError>;
+    ) -> Result<
+        HttpResponseOk<ResultsPage<latest::nat::IpNat<Ipv4Addr>>>,
+        HttpError,
+    >;
+
+    /**
+     * Get all of the external->internal NAT mappings for a given IPv4 address.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/nat/ipv4/{ipv4}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv4_list",
+    }]
+    async fn nat_ipv4_list_v1(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v1::nat::NatIpv4Path>,
+        query: Query<PaginationParams<EmptyScanParams, v1::nat::NatToken>>,
+    ) -> Result<HttpResponseOk<ResultsPage<v1::nat::Ipv4Nat>>, HttpError> {
+        let HttpResponseOk(page) =
+            Self::nat_ipv4_list(rqctx, path, query).await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * Get the NAT mapping for an external IPv4 address and starting L3 port.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/nat/ipv4/{ipv4}/{low}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn nat_ipv4_get(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::nat::NatIpv4PortPath>,
+    ) -> Result<HttpResponseOk<latest::network::NatTarget>, HttpError>;
 
     /**
      * Get the external->internal NAT mapping for the given address/port
@@ -1758,11 +1870,39 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/nat/ipv4/{ipv4}/{low}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv4_get",
     }]
-    async fn nat_ipv4_get(
+    async fn nat_ipv4_get_v1(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::nat::NatIpv4PortPath>,
-    ) -> Result<HttpResponseOk<latest::network::NatTarget>, HttpError>;
+        path: Path<v1::nat::NatIpv4PortPath>,
+    ) -> Result<HttpResponseOk<v1::network::NatTarget>, HttpError> {
+        Self::nat_ipv4_get(rqctx, path).await.map(|resp| resp.map(Into::into))
+    }
+
+    /**
+     * Add a NAT mapping for an external IPv4 address and L3 port range.
+     *
+     * This maps an external IPv4 address and L3 port range to:
+     *  - A sled's IPv6 address
+     *  - The destination NIC's MAC address
+     *  - A Geneve VNI
+     *
+     * These identify the sled on which a guest is running, and give OPTE the
+     * information it needs to identify the guest VM that uses the external IPv4
+     * address and port range when making connections outside of an Oxide rack.
+     */
+
+    #[endpoint {
+        method = PUT,
+        path = "/nat/ipv4/{ipv4}/{low}/{high}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn nat_ipv4_create(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::nat::NatIpv4RangePath>,
+        target: TypedBody<latest::network::NatTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     /**
      * Add an external->internal NAT mapping for the given address/port range
@@ -1776,16 +1916,19 @@ pub trait DpdApi {
      * information it needs to  identify the guest VM that uses the external IPv6
      * and port range when making connections outside of an Oxide rack.
      */
-
     #[endpoint {
         method = PUT,
-        path = "/nat/ipv4/{ipv4}/{low}/{high}"
+        path = "/nat/ipv4/{ipv4}/{low}/{high}",
+        versions = ..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "nat_ipv4_create",
     }]
-    async fn nat_ipv4_create(
+    async fn nat_ipv4_create_v1(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::nat::NatIpv4RangePath>,
-        target: TypedBody<latest::network::NatTarget>,
-    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+        path: Path<v1::nat::NatIpv4RangePath>,
+        target: TypedBody<v1::network::NatTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        Self::nat_ipv4_create(rqctx, path, target.map(Into::into)).await
+    }
 
     /**
      * Clear the NAT mappings for an IPv4 address and starting L3 port.
@@ -1816,7 +1959,7 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/attached-subnet",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn attached_subnet_list(
         rqctx: RequestContext<Self::Context>,
@@ -1838,6 +1981,32 @@ pub trait DpdApi {
      */
     #[endpoint {
         method = GET,
+        path = "/attached-subnet",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "attached_subnet_list",
+    }]
+    async fn attached_subnet_list_v14(
+        rqctx: RequestContext<Self::Context>,
+        query: Query<
+            PaginationParams<EmptyScanParams, v3::route::AttachedSubnetToken>,
+        >,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<v3::attached_subnet::AttachedSubnetEntry>>,
+        HttpError,
+    > {
+        let HttpResponseOk(page) =
+            Self::attached_subnet_list(rqctx, query).await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * Get all of the external subnets with internal mappings
+     */
+    #[endpoint {
+        method = GET,
         path = "/attached_subnet",
         versions = VERSION_ATTACHED_SUBNETS..VERSION_OPENAPI_LINT,
         operation_id = "attached_subnet_list",
@@ -1851,7 +2020,7 @@ pub trait DpdApi {
         HttpResponseOk<ResultsPage<v3::attached_subnet::AttachedSubnetEntry>>,
         HttpError,
     > {
-        Self::attached_subnet_list(rqctx, query).await
+        Self::attached_subnet_list_v14(rqctx, query).await
     }
 
     /**
@@ -1860,12 +2029,30 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/attached-subnet/{subnet}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn attached_subnet_get(
         rqctx: RequestContext<Self::Context>,
         path: Path<latest::route::SubnetPath>,
     ) -> Result<HttpResponseOk<latest::network::InstanceTarget>, HttpError>;
+
+    /**
+     * Get the mapping for the given external subnet.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/attached-subnet/{subnet}",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "attached_subnet_get",
+    }]
+    async fn attached_subnet_get_v14(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v3::route::SubnetPath>,
+    ) -> Result<HttpResponseOk<v3::network::InstanceTarget>, HttpError> {
+        Self::attached_subnet_get(rqctx, path)
+            .await
+            .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Get the mapping for the given external subnet.
@@ -1880,8 +2067,26 @@ pub trait DpdApi {
         rqctx: RequestContext<Self::Context>,
         path: Path<v3::route::SubnetPath>,
     ) -> Result<HttpResponseOk<v3::network::InstanceTarget>, HttpError> {
-        Self::attached_subnet_get(rqctx, path).await
+        Self::attached_subnet_get_v14(rqctx, path).await
     }
+
+    /**
+     * Add a mapping to an internal target for an external subnet address.
+     *
+     * The target identifies the gimlet on which a guest is running, and gives
+     * OPTE the information it needs to identify the guest VM that uses the
+     * external subnet.
+     */
+    #[endpoint {
+        method = PUT,
+        path = "/attached-subnet/{subnet}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn attached_subnet_create(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::route::SubnetPath>,
+        target: TypedBody<latest::network::InstanceTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     /**
      * Add a mapping to an internal target for an external subnet address.
@@ -1893,13 +2098,16 @@ pub trait DpdApi {
     #[endpoint {
         method = PUT,
         path = "/attached-subnet/{subnet}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "attached_subnet_create",
     }]
-    async fn attached_subnet_create(
+    async fn attached_subnet_create_v14(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::route::SubnetPath>,
-        target: TypedBody<latest::network::InstanceTarget>,
-    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+        path: Path<v3::route::SubnetPath>,
+        target: TypedBody<v3::network::InstanceTarget>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        Self::attached_subnet_create(rqctx, path, target.map(Into::into)).await
+    }
 
     /**
      * Add a mapping to an internal target for an external subnet address.
@@ -1919,7 +2127,7 @@ pub trait DpdApi {
         path: Path<v3::route::SubnetPath>,
         target: TypedBody<v3::network::InstanceTarget>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-        Self::attached_subnet_create(rqctx, path, target).await
+        Self::attached_subnet_create_v14(rqctx, path, target).await
     }
 
     /**
@@ -2505,14 +2713,24 @@ pub trait DpdApi {
     /**
      * Create an external-only multicast group configuration.
      *
-     * External-only groups are used for IPv4 and non-admin-local IPv6 multicast
-     * traffic that doesn't require replication infrastructure. These groups use
-     * simple forwarding tables and require a NAT target.
+     * External-only groups carry either IPv4 or IPv6 traffic and share their
+     * NAT target's replication groups. Any IPv6 scope from 3 through f can be
+     * used, including admin-local, except for the reserved underlay subnet of
+     * ff04::/64, which belongs specifically to the internal multicast API.
+     *
+     * The group address determines whether the group is any-source (ASM) or
+     * source-specific (SSM). An SSM group requires at least one exact source.
+     *
+     * These groups have no member subscribers, as membership lives
+     * only on the underlay group mapped to by the required NAT target.
+     *
+     * The NAT target must reference an existing underlay group. The underlay
+     * group cannot already be referenced by another external group.
      */
     #[endpoint {
         method = POST,
         path = "/multicast/external-groups",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_group_create_external(
         rqctx: RequestContext<Self::Context>,
@@ -2521,6 +2739,43 @@ pub trait DpdApi {
         HttpResponseCreated<latest::mcast::MulticastGroupExternalResponse>,
         HttpError,
     >;
+
+    /**
+     * Create an external-only multicast group configuration.
+     *
+     * External-only groups are used for IPv4 and non-admin-local IPv6 multicast
+     * traffic that doesn't require replication infrastructure. These groups use
+     * simple forwarding tables and require a NAT target.
+     */
+    #[endpoint {
+        method = POST,
+        path = "/multicast/external-groups",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_group_create_external",
+    }]
+    async fn multicast_group_create_external_v14(
+        rqctx: RequestContext<Self::Context>,
+        group: TypedBody<v14::mcast::MulticastGroupCreateExternalEntry>,
+    ) -> Result<
+        HttpResponseCreated<v14::mcast::MulticastGroupExternalResponse>,
+        HttpError,
+    > {
+        let body = group
+            .try_map(|entry| {
+                v15::mcast::MulticastGroupCreateExternalEntry::try_from(entry)
+            })
+            .map_err(|e: v15::mcast::MulticastGroupCreateExternalError| {
+                HttpError::for_bad_request(None, e.to_string())
+            })?;
+
+        // As of v14 (`OPENAPI_LINT`), a NAT target naming a missing underlay
+        // group returned a 400, and this path now returns the v15 409.
+        // v14 and earlier never reached production racks, which means there
+        // was no existing caller for this to break.
+        Self::multicast_group_create_external(rqctx, body)
+            .await
+            .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Create an external-only multicast group configuration.
@@ -2542,7 +2797,7 @@ pub trait DpdApi {
         HttpResponseCreated<v8::mcast::MulticastGroupExternalResponse>,
         HttpError,
     > {
-        Self::multicast_group_create_external(rqctx, group.map(Into::into))
+        Self::multicast_group_create_external_v14(rqctx, group.map(Into::into))
             .await
             .map(|resp| resp.map(Into::into))
     }
@@ -2661,15 +2916,14 @@ pub trait DpdApi {
     }
 
     /**
-     * Delete a multicast group configuration by IP address (API version 4+).
+     * Delete a multicast group configuration by IP address.
      *
-     * All groups have tags (auto-generated if not provided at creation).
-     * The tag query parameter must match the group's existing tag.
+     * The `tag` query parameter must match the group's existing tag.
      */
     #[endpoint {
         method = DELETE,
         path = "/multicast/groups/{group_ip}",
-        versions = VERSION_MCAST_STRICT_UNDERLAY..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_group_delete(
         rqctx: RequestContext<Self::Context>,
@@ -2678,12 +2932,28 @@ pub trait DpdApi {
     ) -> Result<HttpResponseDeleted, HttpError>;
 
     /**
+     * Delete a multicast group configuration by IP address (API version 4+).
+     *
+     * All groups have tags (auto-generated if not provided at creation).
+     * The tag query parameter must match the group's existing tag.
+     */
+    #[endpoint {
+        method = DELETE,
+        path = "/multicast/groups/{group_ip}",
+        versions = VERSION_MCAST_STRICT_UNDERLAY..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_group_delete",
+    }]
+    async fn multicast_group_delete_v8(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v1::mcast::MulticastGroupIpParam>,
+        query: Query<v8::mcast::MulticastGroupTagQuery>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        Self::multicast_group_delete(rqctx, path, query.map(Into::into)).await
+    }
+
+    /**
      * Delete a multicast group configuration by IP address.
      */
-    // This is a required method because the latest version requires a
-    // `MulticastGroupTagQuery` query parameter for tag validation, which
-    // the v1 endpoint does not have. There is no sensible default tag to
-    // synthesize, so the implementation must handle this case directly.
     #[endpoint {
         method = DELETE,
         path = "/multicast/groups/{group_ip}",
@@ -2693,7 +2963,21 @@ pub trait DpdApi {
     async fn multicast_group_delete_v1(
         rqctx: RequestContext<Self::Context>,
         path: Path<v1::mcast::MulticastGroupIpParam>,
-    ) -> Result<HttpResponseDeleted, HttpError>;
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        let param = path.into_inner();
+        let tag = Self::multicast_group_tag(rqctx.context(), param.group_ip)?;
+        Self::multicast_group_delete_v8(
+            rqctx,
+            Path::from(param),
+            Query::from(v8::mcast::MulticastGroupTagQuery { tag: tag.into() }),
+        )
+        .await
+    }
+
+    fn multicast_group_tag(
+        context: &Self::Context,
+        group_ip: IpAddr,
+    ) -> Result<String, HttpError>;
 
     /**
      * Reset all multicast group configurations.
@@ -2712,12 +2996,31 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups/{group_ip}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_group_get(
         rqctx: RequestContext<Self::Context>,
         path: Path<latest::mcast::MulticastGroupIpParam>,
     ) -> Result<HttpResponseOk<latest::mcast::MulticastGroupResponse>, HttpError>;
+
+    /**
+     * Get the multicast group configuration for a given group IP address.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/groups/{group_ip}",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_group_get",
+    }]
+    async fn multicast_group_get_v14(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v1::mcast::MulticastGroupIpParam>,
+    ) -> Result<HttpResponseOk<v14::mcast::MulticastGroupResponse>, HttpError>
+    {
+        Self::multicast_group_get(rqctx, path)
+            .await
+            .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Get the multicast group configuration for a given group IP address.
@@ -2733,7 +3036,7 @@ pub trait DpdApi {
         path: Path<v1::mcast::MulticastGroupIpParam>,
     ) -> Result<HttpResponseOk<v8::mcast::MulticastGroupResponse>, HttpError>
     {
-        Self::multicast_group_get(rqctx, path)
+        Self::multicast_group_get_v14(rqctx, path)
             .await
             .map(|resp| resp.map(Into::into))
     }
@@ -2851,7 +3154,7 @@ pub trait DpdApi {
     #[endpoint {
         method = PUT,
         path = "/multicast/underlay-groups/{group_ip}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_group_update_underlay(
         rqctx: RequestContext<Self::Context>,
@@ -2862,6 +3165,33 @@ pub trait DpdApi {
         HttpResponseOk<latest::mcast::MulticastGroupUnderlayResponse>,
         HttpError,
     >;
+
+    /// Update an underlay (internal) multicast group configuration.
+    ///
+    /// The `tag` query parameter must match the group's existing tag.
+    #[endpoint {
+        method = PUT,
+        path = "/multicast/underlay-groups/{group_ip}",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_group_update_underlay",
+    }]
+    async fn multicast_group_update_underlay_v14(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v8::mcast::MulticastUnderlayGroupIpParam>,
+        query: Query<v8::mcast::MulticastGroupTagQuery>,
+        group: TypedBody<v14::mcast::MulticastGroupUpdateUnderlayEntry>,
+    ) -> Result<
+        HttpResponseOk<v14::mcast::MulticastGroupUnderlayResponse>,
+        HttpError,
+    > {
+        Self::multicast_group_update_underlay(
+            rqctx,
+            path,
+            query.map(Into::into),
+            group,
+        )
+        .await
+    }
 
     /// Update an underlay (internal) multicast group configuration.
     ///
@@ -2881,7 +3211,7 @@ pub trait DpdApi {
         HttpResponseOk<v8::mcast::MulticastGroupUnderlayResponse>,
         HttpError,
     > {
-        Self::multicast_group_update_underlay(
+        Self::multicast_group_update_underlay_v14(
             rqctx,
             path,
             query,
@@ -2898,11 +3228,6 @@ pub trait DpdApi {
      * Underlay groups are used for admin-scoped IPv6 multicast traffic that
      * requires replication infrastructure with external and underlay members.
      */
-    // Required method: v1 carries `tag` as `Option<String>` in the body, while
-    // the latest version moves it to a required `MulticastGroupTagQuery`.
-    // Resolving a `None` body tag means reading the existing group's tag from
-    // switch state, which is reachable only through the concrete context type
-    // in the implementation.
     #[endpoint {
         method = PUT,
         path = "/multicast/underlay-groups/{group_ip}",
@@ -2915,6 +3240,65 @@ pub trait DpdApi {
         group: TypedBody<v1::mcast::MulticastGroupUpdateUnderlayEntry>,
     ) -> Result<
         HttpResponseOk<v1::mcast::MulticastGroupUnderlayResponse>,
+        HttpError,
+    > {
+        let addr = path.into_inner().group_ip;
+        let group_ip = v8::mcast::UnderlayMulticastIpv6::try_from(addr)
+            .map_err(|e| {
+                HttpError::for_bad_request(
+                    None,
+                    format!("invalid group_ip: {e}"),
+                )
+            })?;
+        let mut entry = group.into_inner();
+        let tag = match entry.tag.take() {
+            Some(tag) => tag,
+            None => {
+                Self::multicast_group_tag(rqctx.context(), group_ip.into())?
+            }
+        };
+        let path =
+            Path::from(v8::mcast::MulticastUnderlayGroupIpParam { group_ip });
+        let entry = v8::mcast::MulticastGroupUpdateUnderlayEntry::from(entry);
+
+        Self::multicast_group_update_underlay_v8(
+            rqctx,
+            path,
+            Query::from(v8::mcast::MulticastGroupTagQuery { tag: tag.into() }),
+            TypedBody::from(entry),
+        )
+        .await
+        .map(|resp| resp.map(Into::into))
+    }
+
+    /**
+     * Update an external-only multicast group configuration for a given group IP address.
+     *
+     * External-only groups carry IPv4 or IPv6 traffic and share their NAT
+     * target's replication groups. Any IPv6 scope from 3 through f can be
+     * used, including admin-local, except for the reserved underlay subnet of
+     * ff04::/64, which belongs to the internal multicast API.
+     *
+     * The path address must be a valid external multicast address.
+     *
+     * Omitting `sources` preserves the group's existing source filter.
+     *
+     * The `tag` query parameter must match the group's existing tag.
+     * The NAT target must reference an existing underlay group. The underlay
+     * group cannot be referenced by another external group.
+     */
+    #[endpoint {
+        method = PUT,
+        path = "/multicast/external-groups/{group_ip}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn multicast_group_update_external(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::mcast::MulticastExternalGroupIpParam>,
+        query: Query<latest::mcast::MulticastGroupTagQuery>,
+        group: TypedBody<latest::mcast::MulticastGroupUpdateExternalEntry>,
+    ) -> Result<
+        HttpResponseOk<latest::mcast::MulticastGroupExternalResponse>,
         HttpError,
     >;
 
@@ -2929,17 +3313,46 @@ pub trait DpdApi {
     #[endpoint {
         method = PUT,
         path = "/multicast/external-groups/{group_ip}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_group_update_external",
     }]
-    async fn multicast_group_update_external(
+    async fn multicast_group_update_external_v14(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::mcast::MulticastGroupIpParam>,
-        query: Query<latest::mcast::MulticastGroupTagQuery>,
-        group: TypedBody<latest::mcast::MulticastGroupUpdateExternalEntry>,
+        path: Path<v1::mcast::MulticastGroupIpParam>,
+        query: Query<v8::mcast::MulticastGroupTagQuery>,
+        group: TypedBody<v14::mcast::MulticastGroupUpdateExternalEntry>,
     ) -> Result<
-        HttpResponseOk<latest::mcast::MulticastGroupExternalResponse>,
+        HttpResponseOk<v14::mcast::MulticastGroupExternalResponse>,
         HttpError,
-    >;
+    > {
+        let path = path.try_map(|param| {
+            v15::mcast::ensure_ssm_range_matches(param.group_ip)
+                .map_err(|e| HttpError::for_bad_request(None, e.to_string()))?;
+            v15::mcast::MulticastExternalGroupIpParam::try_from(param)
+                .map_err(|e| HttpError::for_bad_request(None, e.to_string()))
+        })?;
+
+        let group = group
+            .try_map(|entry| {
+                v15::mcast::MulticastGroupUpdateExternalEntry::try_from(entry)
+            })
+            .map_err(|e: v15::mcast::MulticastGroupCreateExternalError| {
+                HttpError::for_bad_request(None, e.to_string())
+            })?;
+
+        // As of v14 (`OPENAPI_LINT`), a NAT target naming a missing underlay
+        // group returned a 400, and this path now returns the v15 409.
+        // v14 and earlier never reached production racks, which means there
+        // was no existing caller for this to break.
+        Self::multicast_group_update_external(
+            rqctx,
+            path,
+            query.map(Into::into),
+            group,
+        )
+        .await
+        .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Update an external-only multicast group configuration for a given group IP address.
@@ -2964,7 +3377,7 @@ pub trait DpdApi {
         HttpResponseOk<v8::mcast::MulticastGroupExternalResponse>,
         HttpError,
     > {
-        Self::multicast_group_update_external(
+        Self::multicast_group_update_external_v14(
             rqctx,
             path,
             query,
@@ -2979,11 +3392,6 @@ pub trait DpdApi {
      *
      * Tags are optional for backward compatibility.
      */
-    // Required method: v7 carries `tag` as `Option<String>` in the body, while
-    // the latest version moves it to a required `MulticastGroupTagQuery`.
-    // Resolving a `None` body tag means reading the existing group's tag from
-    // switch state, which is reachable only through the concrete context type
-    // in the implementation.
     #[endpoint {
         method = PUT,
         path = "/multicast/external-groups/{group_ip}",
@@ -2997,7 +3405,27 @@ pub trait DpdApi {
     ) -> Result<
         HttpResponseCreated<v7::mcast::MulticastGroupExternalResponse>,
         HttpError,
-    >;
+    > {
+        let param = path.into_inner();
+        let mut entry = group.into_inner();
+        let tag = match entry.tag.take() {
+            Some(tag) => tag,
+            None => Self::multicast_group_tag(rqctx.context(), param.group_ip)?,
+        };
+
+        let entry = v8::mcast::MulticastGroupUpdateExternalEntry::from(entry);
+        let HttpResponseOk(response) =
+            Self::multicast_group_update_external_v8(
+                rqctx,
+                Path::from(param),
+                Query::from(v8::mcast::MulticastGroupTagQuery {
+                    tag: tag.into(),
+                }),
+                TypedBody::from(entry),
+            )
+            .await?;
+        Ok(HttpResponseCreated(response.into()))
+    }
 
     /**
      * Update an external-only multicast group configuration for a given group IP address.
@@ -3005,7 +3433,6 @@ pub trait DpdApi {
      * External-only groups are used for IPv4 and non-admin-scoped IPv6
      * multicast traffic that doesn't require replication infrastructure.
      */
-    // Required method: same reason as `multicast_group_update_external_v7`.
     #[endpoint {
         method = PUT,
         path = "/multicast/external-groups/{group_ip}",
@@ -3019,7 +3446,15 @@ pub trait DpdApi {
     ) -> Result<
         HttpResponseCreated<v1::mcast::MulticastGroupExternalResponse>,
         HttpError,
-    >;
+    > {
+        Self::multicast_group_update_external_v7(
+            rqctx,
+            path,
+            group.map(Into::into),
+        )
+        .await
+        .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * List all multicast groups.
@@ -3027,7 +3462,7 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_groups_list(
         rqctx: RequestContext<Self::Context>,
@@ -3048,6 +3483,32 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_groups_list",
+    }]
+    async fn multicast_groups_list_v14(
+        rqctx: RequestContext<Self::Context>,
+        query_params: Query<
+            PaginationParams<EmptyScanParams, v1::mcast::MulticastGroupIpParam>,
+        >,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<v14::mcast::MulticastGroupResponse>>,
+        HttpError,
+    > {
+        let HttpResponseOk(page) =
+            Self::multicast_groups_list(rqctx, query_params).await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * List all multicast groups.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/groups",
         versions = VERSION_MCAST_STRICT_UNDERLAY..VERSION_OPENAPI_LINT,
         operation_id = "multicast_groups_list",
     }]
@@ -3061,7 +3522,7 @@ pub trait DpdApi {
         HttpError,
     > {
         let HttpResponseOk(page) =
-            Self::multicast_groups_list(rqctx, query_params).await?;
+            Self::multicast_groups_list_v14(rqctx, query_params).await?;
         Ok(HttpResponseOk(ResultsPage {
             items: page.items.into_iter().map(Into::into).collect(),
             next_page: page.next_page,
@@ -3128,7 +3589,7 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/tags/{tag}",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
     }]
     async fn multicast_groups_list_by_tag(
         rqctx: RequestContext<Self::Context>,
@@ -3154,6 +3615,41 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/tags/{tag}",
+        versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_groups_list_by_tag",
+    }]
+    async fn multicast_groups_list_by_tag_v14(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v8::mcast::MulticastTagPath>,
+        query_params: Query<
+            PaginationParams<EmptyScanParams, v1::mcast::MulticastGroupIpParam>,
+        >,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<v14::mcast::MulticastGroupResponse>>,
+        HttpError,
+    > {
+        let HttpResponseOk(page) = Self::multicast_groups_list_by_tag(
+            rqctx,
+            path.map(Into::into),
+            query_params,
+        )
+        .await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * List all multicast groups with a given tag.
+     *
+     * Returns paginated multicast groups matching the specified tag. Tags are
+     * assigned at group creation and are immutable. Use this endpoint to find
+     * all groups associated with a specific client or component.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/tags/{tag}",
         versions = VERSION_MCAST_STRICT_UNDERLAY..VERSION_OPENAPI_LINT,
         operation_id = "multicast_groups_list_by_tag",
     }]
@@ -3168,7 +3664,7 @@ pub trait DpdApi {
         HttpError,
     > {
         let HttpResponseOk(page) =
-            Self::multicast_groups_list_by_tag(rqctx, path, query_params)
+            Self::multicast_groups_list_by_tag_v14(rqctx, path, query_params)
                 .await?;
         Ok(HttpResponseOk(ResultsPage {
             items: page.items.into_iter().map(Into::into).collect(),
@@ -3236,6 +3732,21 @@ pub trait DpdApi {
     /**
      * Delete all multicast groups (and associated routes) with a given tag.
      *
+     * Succeeds when no group has the tag.
+     */
+    #[endpoint {
+        method = DELETE,
+        path = "/multicast/tags/{tag}",
+        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+    }]
+    async fn multicast_reset_by_tag(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::mcast::MulticastTagPath>,
+    ) -> Result<HttpResponseDeleted, HttpError>;
+
+    /**
+     * Delete all multicast groups (and associated routes) with a given tag.
+     *
      * This is idempotent: if no groups exist with the given tag, the operation
      * returns success (the desired end state of "no groups with this tag" is
      * achieved). Use this endpoint for bulk cleanup of all groups associated
@@ -3244,12 +3755,15 @@ pub trait DpdApi {
     #[endpoint {
         method = DELETE,
         path = "/multicast/tags/{tag}",
-        versions = VERSION_MCAST_STRICT_UNDERLAY..,
+        versions = VERSION_MCAST_STRICT_UNDERLAY..VERSION_MCAST_EXTERNAL_SCOPE,
+        operation_id = "multicast_reset_by_tag",
     }]
-    async fn multicast_reset_by_tag(
+    async fn multicast_reset_by_tag_v8(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::mcast::MulticastTagPath>,
-    ) -> Result<HttpResponseDeleted, HttpError>;
+        path: Path<v8::mcast::MulticastTagPath>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        Self::multicast_reset_by_tag(rqctx, path.map(Into::into)).await
+    }
 
     /**
      * Delete all multicast groups (and associated routes) with a given tag.
@@ -3264,7 +3778,7 @@ pub trait DpdApi {
         rqctx: RequestContext<Self::Context>,
         path: Path<v1::misc::TagPath>,
     ) -> Result<HttpResponseDeleted, HttpError> {
-        Self::multicast_reset_by_tag(rqctx, path.map(Into::into)).await
+        Self::multicast_reset_by_tag_v8(rqctx, path.map(Into::into)).await
     }
 
     /**
@@ -3286,8 +3800,6 @@ pub trait DpdApi {
     /**
      * Delete all multicast groups (and associated routes) without a tag.
      */
-    // Required method: the latest version always returns 410 Gone, while v1
-    // actually deletes untagged groups. The semantic behavior is different.
     #[endpoint {
         method = DELETE,
         path = "/multicast/untagged",
@@ -3295,8 +3807,10 @@ pub trait DpdApi {
         operation_id = "multicast_reset_untagged",
     }]
     async fn multicast_reset_untagged_v1(
-        rqctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseDeleted, HttpError>;
+        _rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        Ok(HttpResponseDeleted())
+    }
 
     /**
      * Get the physical coding sublayer (PCS) counters for all links.
