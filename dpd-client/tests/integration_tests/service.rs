@@ -15,11 +15,12 @@ use dpd_client::types::Ipv4Entry;
 use dpd_client::types::Ipv6Entry;
 use packet::{Endpoint, L4Endpoint, eth, icmp, ipv4, sidecar};
 
+use crate::integration_tests::common;
+use crate::integration_tests::common::PktCallbacks;
 use crate::integration_tests::common::prelude::*;
-use crate::integration_tests::common::{self, PktCallbacks};
-use crate::integration_tests::counters::{
-    check_counters_unchanged, one_counted_test,
-};
+use crate::integration_tests::counters;
+use crate::integration_tests::counters::check_counters_unchanged;
+use crate::integration_tests::counters::one_counted_test;
 
 struct ServiceTest {
     ingress: PhysPort,
@@ -51,17 +52,6 @@ impl ServiceTest {
             ctrl: PktCallbacks::default(),
         }
     }
-}
-
-// Packets sent to an IP address assigned to a switch port should be forwarded
-// to the service port with an added sidecar header.
-#[tokio::test]
-#[ignore]
-async fn test_service_ipv4_unicast() -> TestResult {
-    let switch = &*get_switch().await;
-    let conf = ServiceTest::service_ingress();
-    self::run_unicast_ipv4_service(switch, conf).await?;
-    Ok(())
 }
 
 /// Runs a unicast IPv4 test from src to dst using the given config.
@@ -217,6 +207,68 @@ async fn test_service_ipv6_unicast_hop_limit_one() -> TestResult {
         1,
     )
     .await
+}
+
+// Packets sent to an IP address assigned to a switch port should be forwarded
+// to the service port with an added sidecar header.
+#[tokio::test]
+#[ignore]
+async fn test_service_ipv4_unicast() -> TestResult {
+    let switch = &*get_switch().await;
+    let conf = ServiceTest::service_ingress();
+    self::run_unicast_ipv4_service(switch, conf).await?;
+    Ok(())
+}
+
+/// Fragmented packets to the switch zone are dropped like they are
+/// everywhere else on sidecar.
+#[tokio::test]
+#[ignore]
+async fn service_drops_first_ipv4_fragment() -> TestResult {
+    let switch = &*get_switch().await;
+    let mut conf = ServiceTest::service_ingress();
+    conf.ctrl.modify_pkt = PktCallbacks::first_fragment;
+    conf.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::run_unicast_ipv4_service(switch, conf).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Test above but for frag_offset != 0
+#[tokio::test]
+#[ignore]
+async fn service_drops_last_ipv4_fragment() -> TestResult {
+    let switch = &*get_switch().await;
+    let mut conf = ServiceTest::service_ingress();
+    conf.ctrl.modify_pkt = PktCallbacks::last_fragment;
+    conf.ctrl.modify_exchange = PktCallbacks::no_response;
+
+    let before = switch.get_counter("ipv4_fragment", None).await?;
+
+    self::run_unicast_ipv4_service(switch, conf).await?;
+
+    counters::check_counter_incremented(
+        switch,
+        "ipv4_fragment",
+        before,
+        1,
+        None,
+    )
+    .await?;
+
+    Ok(())
 }
 
 // Packets sent to an IP address assigned to a switch port should be forwarded
