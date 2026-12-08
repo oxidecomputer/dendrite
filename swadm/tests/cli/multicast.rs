@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 
 use anyhow::Context;
+use oxnet::MulticastMac;
 use serial_test::serial;
 
 use crate::cmd;
@@ -37,7 +38,6 @@ const OTHER_TAG: &str = "swadm_multicast_other";
 const EXT_IPV4_MIXED_TAG: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 52);
 
 const MEMBER_LINK: &str = "int0/0";
-const INNER_MAC: &str = "11:22:33:44:55:66";
 
 /// Delete the test groups, then (re-)create the two external groups and their
 /// underlay groups with `swadm multicast add`. The returned [`Cleanup`] guard
@@ -92,12 +92,12 @@ fn add_args() -> [String; 2] {
         format!(
             "multicast add {EXT_IPV4} -i {UNDERLAY_IPV6} \
              --member {MEMBER_LINK}:underlay --member {MEMBER_LINK}:external \
-             -m {INNER_MAC} -v {EXT_VNI} --vlan {EXT_VLAN} -s {EXT_SOURCE} \
+             -v {EXT_VNI} --vlan {EXT_VLAN} -s {EXT_SOURCE} \
              -s {EXT_SOURCE_2} -t {TEST_TAG}"
         ),
         format!(
             "multicast add {EXT_IPV4_ASM} --underlay {UNDERLAY_IPV6_EMPTY} \
-             --mac {INNER_MAC} --vni {EXT_VNI} --tag {TEST_TAG}"
+             --vni {EXT_VNI} --tag {TEST_TAG}"
         ),
     ]
 }
@@ -270,7 +270,7 @@ fn multicast_add_del_are_idempotent() -> anyhow::Result<()> {
 
     cmd::swadm(format!(
         "multicast add {EXT_IPV4_ASM} --underlay {UNDERLAY_IPV6_EMPTY} \
-         --mac {INNER_MAC} --vni {EXT_VNI} -s {EXT_SOURCE} --tag {TEST_TAG}"
+         --vni {EXT_VNI} -s {EXT_SOURCE} --tag {TEST_TAG}"
     ))?;
     cmd::swadm(format!("multicast get {EXT_IPV4_ASM}"))?
         .mask(&*cmd::re::GROUP_ID)
@@ -387,7 +387,7 @@ fn multicast_add_rejects_taken_underlay() -> anyhow::Result<()> {
 
     let err = cmd::swadm(format!(
         "multicast add {EXT_IPV4_MIXED_TAG} --underlay {UNDERLAY_IPV6} \
-         --mac {INNER_MAC} --vni {EXT_VNI} --tag {TEST_TAG}"
+         --vni {EXT_VNI} --tag {TEST_TAG}"
     ))
     .expect_err("another external group already targets the underlay");
     cmd::Output::try_from(err)?
@@ -414,14 +414,14 @@ fn multicast_add_rejects_changed_pair() -> anyhow::Result<()> {
         (
             format!(
                 "multicast add {EXT_IPV4_ASM} --underlay {UNDERLAY_IPV6_SPARE} \
-                 --mac {INNER_MAC} --vni {EXT_VNI} --tag {TEST_TAG}"
+                 --vni {EXT_VNI} --tag {TEST_TAG}"
             ),
             "multicast_add_repoint.txt",
         ),
         (
             format!(
                 "multicast add {EXT_IPV4_ASM} --underlay {UNDERLAY_IPV6_EMPTY} \
-                 --mac {INNER_MAC} --vni {EXT_VNI} --tag other_tag"
+                 --vni {EXT_VNI} --tag other_tag"
             ),
             "multicast_add_external_tag_mismatch.txt",
         ),
@@ -448,9 +448,8 @@ fn multicast_add_rejects_changed_members() -> anyhow::Result<()> {
     let cleanup = create_groups()?;
 
     let err = cmd::swadm(format!(
-        "multicast add {EXT_IPV4} -i {UNDERLAY_IPV6} -m {INNER_MAC} \
-         -v {EXT_VNI} --vlan {EXT_VLAN} -s {EXT_SOURCE} -s {EXT_SOURCE_2} \
-         -t {TEST_TAG}"
+        "multicast add {EXT_IPV4} -i {UNDERLAY_IPV6} -v {EXT_VNI} \
+         --vlan {EXT_VLAN} -s {EXT_SOURCE} -s {EXT_SOURCE_2} -t {TEST_TAG}"
     ))
     .expect_err("add should not change the members of an existing underlay");
 
@@ -499,7 +498,7 @@ fn multicast_del_finishes_with_underlay() -> anyhow::Result<()> {
 fn multicast_add_rejects_underlay_group() -> anyhow::Result<()> {
     let err = cmd::swadm(format!(
         "multicast add {UNDERLAY_IPV6} -i {UNDERLAY_IPV6_EMPTY} \
-         -m {INNER_MAC} -v {EXT_VNI}"
+         -v {EXT_VNI}"
     ))
     .expect_err("an underlay address is not a valid external group");
     cmd::Output::try_from(err)?
@@ -515,7 +514,7 @@ fn multicast_add_del_default_tag() -> anyhow::Result<()> {
 
     cmd::swadm(format!(
         "multicast add {EXT_IPV4_DEFAULT_TAG} -i {UNDERLAY_IPV6_DEFAULT_TAG} \
-         -m {INNER_MAC} -v {EXT_VNI}"
+         -v {EXT_VNI}"
     ))?;
     cmd::swadm(format!("multicast get {EXT_IPV4_DEFAULT_TAG}"))?
         .mask(&*cmd::re::GROUP_ID)
@@ -581,9 +580,10 @@ async fn create_mixed_tag_groups(
                 internal_forwarding: types::ExternalInternalForwarding {
                     nat_target: types::ExternalNatTarget {
                         internal_ip: underlay,
-                        inner_mac: INNER_MAC
-                            .parse::<common::network::MacAddr>()?
-                            .into(),
+                        inner_mac: common::network::MacAddr::from(
+                            EXT_IPV4_MIXED_TAG.derive_multicast_mac(),
+                        )
+                        .into(),
                         vni: common::network::Vni::new(EXT_VNI)?,
                     },
                 },
