@@ -42,8 +42,8 @@
 //! ```text
 //! $ swadm multicast list -t oxide-demo
 //! Group IP       Kind      Ext Group ID  UL Group ID  Tag         Detail
-//! 224.0.1.50     external  65532         -            oxide-demo  nat=ff04::2 mac=01:00:5e:00:01:32 vni=88 vlan=- src=any
-//! 232.123.45.99  external  65534         -            oxide-demo  nat=ff04::1 mac=01:00:5e:7b:2d:63 vni=77 vlan=10 src=10.0.0.1,10.0.0.2
+//! 224.0.1.50     external  65532         -            oxide-demo  nat=ff04::2 vni=88 vlan=- src=any
+//! 232.123.45.99  external  65534         -            oxide-demo  nat=ff04::1 vni=77 vlan=10 src=10.0.0.1,10.0.0.2
 //! ff04::1        underlay  65534         65533        oxide-demo  rear0/0(underlay) qsfp0/0(external)
 //! ff04::2        underlay  65532         65531        oxide-demo  -
 //! ```
@@ -54,7 +54,7 @@
 //! Kind:               external
 //! External group ID:  65534
 //! Tag:                oxide-demo
-//! NAT target:         ff04::1 (mac 01:00:5e:7b:2d:63, vni 77)
+//! NAT target:         ff04::1 (vni 77)
 //! VLAN:               10
 //! Sources:            10.0.0.1,10.0.0.2
 //! ```
@@ -95,10 +95,9 @@ use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
 use colored::Colorize;
 use futures::stream::{StreamExt, TryStreamExt};
-use oxnet::MulticastMac;
 use tabwriter::TabWriter;
 
-use common::network::{MacAddr, Vni};
+use common::network::Vni;
 use dpd_client::{Client, ClientInfo, types};
 use dpd_types::mcast::{
     ExactSource, ExternalMulticastIp, ExternalMulticastIpError, MulticastTag,
@@ -590,9 +589,8 @@ impl fmt::Display for ExternalSummary<'_> {
         let nat_target = &self.internal_forwarding.nat_target;
         write!(
             f,
-            "nat={} mac={} vni={}",
+            "nat={} vni={}",
             nat_target.internal_ip,
-            nat_target.inner_mac,
             nat_target.vni.as_u32(),
         )?;
         match self.external_forwarding.vlan_id {
@@ -715,14 +713,7 @@ async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
 
     let external = types::MulticastGroupUpdateExternalEntry {
         internal_forwarding: types::ExternalInternalForwarding {
-            nat_target: types::ExternalNatTarget {
-                internal_ip: underlay,
-                inner_mac: MacAddr::from(
-                    IpAddr::from(group_ip).derive_multicast_mac(),
-                )
-                .into(),
-                vni,
-            },
+            nat_target: types::ExternalNatTarget { internal_ip: underlay, vni },
         },
         external_forwarding: types::ExternalForwarding { vlan_id: vlan },
         sources: Some(match sources.exact_sources() {
@@ -1006,9 +997,8 @@ async fn multicast_get(
             let nat_target = &internal_forwarding.nat_target;
             writeln!(
                 &mut tw,
-                "NAT target:\t{} (mac {}, vni {})",
+                "NAT target:\t{} (vni {})",
                 nat_target.internal_ip,
-                nat_target.inner_mac,
                 nat_target.vni.as_u32(),
             )?;
             match external_forwarding.vlan_id {
@@ -1058,7 +1048,6 @@ mod tests {
             internal_forwarding: types::ExternalInternalForwarding {
                 nat_target: types::ExternalNatTarget {
                     internal_ip: "ff04::1".parse()?,
-                    inner_mac: "01:00:5e:7b:2d:63".parse::<MacAddr>()?.into(),
                     vni: Vni::new(77)?,
                 },
             },

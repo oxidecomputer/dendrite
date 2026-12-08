@@ -114,11 +114,7 @@ pub(crate) fn add_group_external(
         do_vlan_propagation(s, group_addr, vlan_id, nat_target_group)
             .and_then(|()| {
                 configure_external_tables(
-                    s,
-                    group_addr,
-                    nat_target.into(),
-                    vlan_id,
-                    &sources,
+                    s, group_addr, nat_target, vlan_id, &sources,
                 )
             })
             .map_err(|e| {

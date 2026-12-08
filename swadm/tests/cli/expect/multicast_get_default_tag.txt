@@ -2,6 +2,6 @@ Group IP:           224.0.1.51
 Kind:               external
 External group ID:  #####
 Tag:                cli
-NAT target:         ff04::5ad:4 (mac 01:00:5e:00:01:33, vni 77)
+NAT target:         ff04::5ad:4 (vni 77)
 VLAN:               (none)
 Sources:            any

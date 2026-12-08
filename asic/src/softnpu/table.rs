@@ -554,10 +554,17 @@ impl TableOps<Handle> for Table {
             | (TableType::AttachedSubnetIpv6, "forward_to_v6") => {
                 forward_to_sled_params(&name, action_data)?
             }
-            (TableType::NatIngressIpv4Mcast, "mcast_forward_ipv4_to")
-            | (TableType::NatIngressIpv6Mcast, "mcast_forward_ipv6_to") => {
-                forward_to_sled_params(&name, action_data)?
-            }
+            (
+                TableType::NatIngressIpv4Mcast,
+                action @ "mcast_forward_ipv4_to",
+            )
+            | (
+                TableType::NatIngressIpv6Mcast,
+                action @ "mcast_forward_ipv6_to",
+            ) => (
+                action,
+                target_vni_params(&name, &action_data, &["target", "vni"])?,
+            ),
             // Multicast source filters: no action parameters.
             (TableType::McastIpv4SrcFilter, "allow_source_mcastv4")
             | (TableType::McastIpv6SrcFilter, "allow_source_mcastv6")
@@ -676,26 +683,39 @@ impl TableOps<Handle> for Table {
     }
 }
 
-/// Extract the `forward_to_sled` action parameters shared by the unicast NAT,
-/// multicast NAT, and attached-subnet actions.
+/// Extract the `forward_to_sled` action parameters shared by the unicast NAT
+/// and attached-subnet actions.
 ///
 /// Returns the sidecar-lite action name and serialized parameter bytes.
 fn forward_to_sled_params(
     name: &str,
     action_data: aal::ActionData,
 ) -> AsicResult<(&'static str, Vec<u8>)> {
-    for arg in &action_data.args {
-        if !matches!(arg.name.as_str(), "target" | "vni" | "inner_mac") {
-            return Err(AsicError::Internal(format!(
-                "{name}: unknown argument {}",
-                arg.name
-            )));
-        }
+    let mut params =
+        target_vni_params(name, &action_data, &["target", "vni", "inner_mac"])?;
+    let mac = arg_u64(&action_data, name, "inner_mac")?;
+    params.extend_from_slice(&mac.to_le_bytes()[0..6]);
+    Ok(("forward_to_sled", params))
+}
+
+fn target_vni_params(
+    name: &str,
+    action_data: &aal::ActionData,
+    allowed_args: &[&str],
+) -> AsicResult<Vec<u8>> {
+    if let Some(arg) = action_data
+        .args
+        .iter()
+        .find(|arg| !allowed_args.contains(&arg.name.as_str()))
+    {
+        return Err(AsicError::Internal(format!(
+            "{name}: unknown argument {}",
+            arg.name
+        )));
     }
 
-    let target = arg_ptr(&action_data, name, "target")?;
-    let vni = arg_vni(&action_data, name, "vni")?;
-    let mac = arg_u64(&action_data, name, "inner_mac")?;
+    let target = arg_ptr(action_data, name, "target")?;
+    let vni = arg_vni(action_data, name, "vni")?;
 
     let Some(start) = target.len().checked_sub(16) else {
         return Err(AsicError::Internal(format!(
@@ -709,8 +729,7 @@ fn forward_to_sled_params(
     target_bytes.reverse();
     params.extend_from_slice(&target_bytes);
     params.extend_from_slice(&vni.as_u32().to_le_bytes()[0..3]);
-    params.extend_from_slice(&mac.to_le_bytes()[0..6]);
-    Ok(("forward_to_sled", params))
+    Ok(params)
 }
 
 fn find_arg<'a>(
@@ -1246,6 +1265,51 @@ mod tests {
             forward_to_sled_params("forward_ipv4_to", unknown),
             Err(AsicError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn mcast_forward_serializes_for_sidecar_lite() {
+        let target: Ipv6Addr = "ff04::1:2".parse().unwrap();
+        for (action_name, inner_mac) in [
+            ("mcast_forward_ipv4_to", 0x0100_5e01_0203),
+            ("mcast_forward_ipv6_to", 0x3333_0001_0203),
+        ] {
+            let data = action(
+                action_name,
+                vec![
+                    ("target", ValueTypes::Ptr(target.octets().to_vec())),
+                    ("vni", ValueTypes::U64(0x0012_3456)),
+                ],
+            );
+            let params =
+                target_vni_params(action_name, &data, &["target", "vni"])
+                    .unwrap();
+
+            let mut expected = target.octets().to_vec();
+            expected.reverse();
+            expected.extend_from_slice(&[0x56, 0x34, 0x12]);
+            assert_eq!(params, expected, "{action_name}");
+
+            let with_mac = action(
+                action_name,
+                vec![
+                    ("target", ValueTypes::Ptr(target.octets().to_vec())),
+                    ("vni", ValueTypes::U64(0x0012_3456)),
+                    ("inner_mac", ValueTypes::U64(inner_mac)),
+                ],
+            );
+            assert!(
+                matches!(
+                    target_vni_params(
+                        action_name,
+                        &with_mac,
+                        &["target", "vni"]
+                    ),
+                    Err(AsicError::Internal(_))
+                ),
+                "{action_name}"
+            );
+        }
     }
 
     #[test]

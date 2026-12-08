@@ -1335,9 +1335,10 @@ mod tests {
         InvalidMulticastSource, MAX_TAG_LENGTH, MulticastSourceError,
         MulticastTag, UnderlayMulticastIpv6,
     };
-    use crate::v15::mcast::{
-        MulticastGroupCreateExternalEntryWire,
-        MulticastGroupUpdateExternalEntry,
+    use crate::v15;
+    use crate::v15::mcast::MulticastGroupUpdateExternalEntry;
+    use crate::v16::mcast::{
+        MulticastGroupCreateExternalEntryWire, MulticastGroupExternalResponse,
     };
 
     #[test]
@@ -1645,6 +1646,13 @@ mod tests {
     fn nat_target_json() -> serde_json::Value {
         serde_json::json!({
             "internal_ip": "ff04::1",
+            "vni": 100,
+        })
+    }
+
+    fn nat_target_with_inner_mac_json() -> serde_json::Value {
+        serde_json::json!({
+            "internal_ip": "ff04::1",
             "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
             "vni": 100,
         })
@@ -1668,13 +1676,20 @@ mod tests {
             .is_err()
         );
 
-        let mut unicast_mac = nat_target_json();
+        assert!(
+            serde_json::from_value::<v15::mcast::ExternalInternalForwarding>(
+                forwarding(nat_target_with_inner_mac_json())
+            )
+            .is_ok()
+        );
+
+        let mut unicast_mac = nat_target_with_inner_mac_json();
         unicast_mac["inner_mac"] =
             serde_json::json!({ "a": [0, 0, 94, 0, 0, 1] });
         assert!(
-            serde_json::from_value::<ExternalInternalForwarding>(forwarding(
-                unicast_mac
-            ),)
+            serde_json::from_value::<v15::mcast::ExternalInternalForwarding>(
+                forwarding(unicast_mac)
+            )
             .is_err()
         );
 
@@ -1686,6 +1701,70 @@ mod tests {
             ),)
             .is_err()
         );
+    }
+
+    #[test]
+    fn v15_to_v16_request_ignores_inner_mac() {
+        let create_json = |nat_target| {
+            serde_json::json!({
+                "group_ip": "239.1.2.3",
+                "tag": "test",
+                "internal_forwarding": { "nat_target": nat_target },
+                "external_forwarding": { "vlan_id": null },
+                "sources": null,
+            })
+        };
+        let v15_request: v15::mcast::MulticastGroupCreateExternalEntry =
+            serde_json::from_value(create_json(
+                nat_target_with_inner_mac_json(),
+            ))
+            .unwrap();
+        let expected: MulticastGroupCreateExternalEntry =
+            serde_json::from_value(create_json(nat_target_json())).unwrap();
+        assert_eq!(
+            serde_json::to_value(MulticastGroupCreateExternalEntry::from(
+                v15_request
+            ))
+            .unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+
+        let mut unicast_mac = nat_target_with_inner_mac_json();
+        unicast_mac["inner_mac"] =
+            serde_json::json!({ "a": [0, 0, 94, 0, 0, 1] });
+        assert!(
+            serde_json::from_value::<
+                v15::mcast::MulticastGroupCreateExternalEntry,
+            >(create_json(unicast_mac))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v16_to_v15_response_derives_inner_mac_from_underlay() {
+        let expected_mac = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
+        for group_ip in ["239.1.2.3", "ff0e::1:2:3"] {
+            let resp: MulticastGroupExternalResponse =
+                serde_json::from_value(serde_json::json!({
+                    "group_ip": group_ip,
+                    "external_group_id": 1,
+                    "tag": "test",
+                    "internal_forwarding": { "nat_target": nat_target_json() },
+                    "external_forwarding": { "vlan_id": null },
+                    "sources": null,
+                }))
+                .unwrap();
+            let v15_response =
+                v15::mcast::MulticastGroupExternalResponse::from(resp);
+            let nat_target = v15::network::NatTarget::from(
+                v15_response.internal_forwarding.nat_target,
+            );
+            assert_eq!(nat_target.inner_mac.a, expected_mac, "{group_ip}");
+            assert_eq!(
+                nat_target.internal_ip,
+                "ff04::1".parse::<std::net::Ipv6Addr>().unwrap()
+            );
+        }
     }
 
     fn entry(
@@ -1717,8 +1796,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_update_preserves_optional_sources() {
+    fn v14_to_v15_update_preserves_optional_sources() {
         let source = "192.0.2.1";
+        let nat_target: crate::v1::network::NatTarget =
+            serde_json::from_value(nat_target_with_inner_mac_json()).unwrap();
         for (sources, expected) in [
             (None, None),
             (Some(vec![]), Some(vec![])),
@@ -1728,7 +1809,9 @@ mod tests {
             ),
         ] {
             let entry = crate::v14::mcast::MulticastGroupUpdateExternalEntry {
-                internal_forwarding: internal_forwarding().into(),
+                internal_forwarding: crate::v1::mcast::InternalForwarding {
+                    nat_target: Some(nat_target),
+                },
                 external_forwarding: ExternalForwarding { vlan_id: None },
                 sources,
             };
@@ -1739,7 +1822,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_ssm_range_mismatch_rejected() {
+    fn v14_to_v15_rejects_ssm_range_mismatch() {
         for group in ["ff3e:20::4000:1", "ffbe::4000:1"] {
             let group: IpAddr = group.parse().unwrap();
             assert_eq!(

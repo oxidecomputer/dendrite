@@ -15,8 +15,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aal::ActionParse;
 use aal_macros::*;
-use common::network::{MacAddr, NatTarget};
-use dpd_types::table;
+use dpd_types::{mcast::ExternalNatTarget, table};
 use slog::debug;
 
 use super::{Ipv4MatchKey, Ipv6MatchKey};
@@ -25,25 +24,24 @@ use crate::{Switch, table::*};
 #[derive(ActionParse, Debug)]
 enum Ipv4Action {
     #[action_xlate(name = "mcast_forward_ipv4_to")]
-    Forward { target: Ipv6Addr, inner_mac: MacAddr, vni: u32 },
+    Forward { target: Ipv6Addr, vni: u32 },
 }
 
 #[derive(ActionParse, Debug)]
 enum Ipv6Action {
     #[action_xlate(name = "mcast_forward_ipv6_to")]
-    Forward { target: Ipv6Addr, inner_mac: MacAddr, vni: u32 },
+    Forward { target: Ipv6Addr, vni: u32 },
 }
 
 /// Set a NAT entry for IPv4 multicast traffic.
 pub(crate) fn set_ipv4_entry(
     s: &Switch,
     ip: Ipv4Addr,
-    new_tgt: NatTarget,
+    new_tgt: ExternalNatTarget,
 ) -> DpdResult<()> {
     let match_key = Ipv4MatchKey::new(ip);
     let action_key = Ipv4Action::Forward {
-        target: new_tgt.internal_ip,
-        inner_mac: new_tgt.inner_mac,
+        target: new_tgt.internal_ip.into(),
         vni: new_tgt.vni.as_u32(),
     };
 
@@ -85,12 +83,11 @@ pub(crate) fn reset_ipv4(s: &Switch) -> DpdResult<()> {
 pub(crate) fn set_ipv6_entry(
     s: &Switch,
     ip: Ipv6Addr,
-    new_tgt: NatTarget,
+    new_tgt: ExternalNatTarget,
 ) -> DpdResult<()> {
     let match_key = Ipv6MatchKey::new(ip);
     let action_key = Ipv6Action::Forward {
-        target: new_tgt.internal_ip,
-        inner_mac: new_tgt.inner_mac,
+        target: new_tgt.internal_ip.into(),
         vni: new_tgt.vni.as_u32(),
     };
 
