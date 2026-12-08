@@ -128,6 +128,8 @@ impl TableChaos {
                 TableType::McastIpv6,
                 TableType::McastIpv4SrcFilter,
                 TableType::McastIpv6SrcFilter,
+                TableType::McastIpv4AnySource,
+                TableType::McastIpv6AnySource,
                 TableType::NatIngressIpv4Mcast,
                 TableType::NatIngressIpv6Mcast,
                 TableType::PortMacAddressMcast,

@@ -30,6 +30,7 @@ use packet::{
 
 use crate::integration_tests::common;
 use crate::integration_tests::common::prelude::*;
+use crate::integration_tests::common::reset_after;
 use crate::integration_tests::counters::{
     check_counter_incremented, check_counter_unchanged,
     check_counters_unchanged, one_counted_test,
@@ -5442,6 +5443,8 @@ async fn test_multicast_reset_all_tables() -> TestResult {
         !ipv6_src_filter_table_before.entries.is_empty(),
         "IPv6 source filter table should have entries before reset"
     );
+    assert!(has_any_source_entry(switch, multicast_ip1).await);
+    assert!(has_any_source_entry(switch, multicast_ip2).await);
 
     // Perform full reset
     switch
@@ -5530,6 +5533,10 @@ async fn test_multicast_reset_all_tables() -> TestResult {
         ipv6_src_filter_table_after.entries.is_empty(),
         "IPv6 source filter table should be empty after reset"
     );
+    for table in [ANY_SOURCE_IPV4_TABLE, ANY_SOURCE_IPV6_TABLE] {
+        let dump = switch.client.table_dump(table, false).await?;
+        assert!(dump.entries.is_empty(), "{table} should be empty after reset");
+    }
 
     // Verify that all groups no longer exist
     let groups_after = switch
@@ -7679,13 +7686,21 @@ const SOURCE_FILTER_IPV4_TABLE: &str =
     "Ingress.mcast_ingress.mcast_source_filter_ipv4";
 const SOURCE_FILTER_IPV6_TABLE: &str =
     "Ingress.mcast_ingress.mcast_source_filter_ipv6";
+const ANY_SOURCE_IPV4_TABLE: &str =
+    "Ingress.mcast_ingress.mcast_any_source_ipv4";
+const ANY_SOURCE_IPV6_TABLE: &str =
+    "Ingress.mcast_ingress.mcast_any_source_ipv6";
 
-/// Test that when `IpSrc::Any` is present in the sources list, only a single
-/// /0 entry is added to the source filter table (not individual entries for
-/// each specific source).
-///
-/// This tests the ASM lifecycle where a group starts with specific sources
-/// and later has an "any source" member join.
+async fn has_any_source_entry(switch: &Switch, group: IpAddr) -> bool {
+    let table = match group {
+        IpAddr::V4(_) => ANY_SOURCE_IPV4_TABLE,
+        IpAddr::V6(_) => ANY_SOURCE_IPV6_TABLE,
+    };
+    let group = group.to_string();
+    let dump = switch.client.table_dump(table, false).await.unwrap();
+    dump.entries.iter().any(|entry| entry.keys.get("dst_addr") == Some(&group))
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_source_filter_ipv4_collapses_to_any() -> TestResult {
@@ -7733,7 +7748,6 @@ async fn test_source_filter_ipv4_collapses_to_any() -> TestResult {
     let baseline_count = baseline_table.entries.len();
 
     // Create external group with mixed sources: specific + `Any`
-    // The optimization should collapse this to just one /0 entry
     let external_group = types::MulticastGroupCreateExternalEntry {
         group_ip: external_group_ip.try_into().unwrap(),
         tag: Some(TEST_TAG.to_string()),
@@ -7763,7 +7777,6 @@ async fn test_source_filter_ipv4_collapses_to_any() -> TestResult {
         "Sources containing Any should be normalized to None"
     );
 
-    // Check source filter table - should only have 1 new entry (the /0)
     let after_create_table = switch
         .client
         .table_dump(SOURCE_FILTER_IPV4_TABLE, false)
@@ -7772,9 +7785,10 @@ async fn test_source_filter_ipv4_collapses_to_any() -> TestResult {
 
     assert_eq!(
         after_create_table.entries.len(),
-        baseline_count + 1,
-        "Should have exactly 1 new entry (the /0), not 3 entries"
+        baseline_count,
+        "Any should not add exact source entries"
     );
+    assert!(has_any_source_entry(switch, external_group_ip).await);
 
     // Verify deletion ordering: attempting to delete internal group first should fail
     // because the external group still references it via NAT target
@@ -7874,7 +7888,6 @@ async fn test_source_filter_ipv6_collapses_to_any() -> TestResult {
         "Sources containing Any should be normalized to None"
     );
 
-    // Should only have 1 new entry (the ::/0)
     let after_create_table = switch
         .client
         .table_dump(SOURCE_FILTER_IPV6_TABLE, false)
@@ -7883,9 +7896,10 @@ async fn test_source_filter_ipv6_collapses_to_any() -> TestResult {
 
     assert_eq!(
         after_create_table.entries.len(),
-        baseline_count + 1,
-        "Should have exactly 1 new entry (the ::/0), not 3 entries"
+        baseline_count,
+        "Any should not add exact source entries"
     );
+    assert!(has_any_source_entry(switch, external_group_ip).await);
 
     // Verify deletion ordering: attempting to delete internal group first should fail
     // because the external group still references it via NAT target.
@@ -8021,7 +8035,6 @@ async fn test_source_filter_update_to_any() -> TestResult {
         "Sources containing Any should be normalized to None after update"
     );
 
-    // Should now have only 1 entry (the /0), replacing the 2 specific ones
     let after_update_table = switch
         .client
         .table_dump(SOURCE_FILTER_IPV4_TABLE, false)
@@ -8030,9 +8043,10 @@ async fn test_source_filter_update_to_any() -> TestResult {
 
     assert_eq!(
         after_update_table.entries.len(),
-        baseline_count + 1,
-        "After update with Any, should have only 1 entry (the /0)"
+        baseline_count,
+        "Widening should remove the exact source entries"
     );
+    assert!(has_any_source_entry(switch, external_group_ip).await);
 
     // Narrow to specific sources for (*,G) -> (S,G) transitions, which is
     // exercised below with `sources: None`.
@@ -8075,6 +8089,7 @@ async fn test_source_filter_update_to_any() -> TestResult {
         baseline_count + 2,
         "Narrowing should restore 2 specific entries"
     );
+    assert!(!has_any_source_entry(switch, external_group_ip).await);
 
     let keep_entry = types::MulticastGroupUpdateExternalEntry {
         internal_forwarding: types::ExternalInternalForwarding {
@@ -8277,8 +8292,6 @@ async fn test_source_filter_empty_vec_normalizes_to_any() -> TestResult {
         .expect("Should dump source filter table");
     let baseline_count = baseline_table.entries.len();
 
-    // Create external group with empty sources vec - should normalize to None
-    // and add a single /0 entry (allow any source)
     let external_group = types::MulticastGroupCreateExternalEntry {
         group_ip: external_group_ip.try_into().unwrap(),
         tag: Some(TEST_TAG.to_string()),
@@ -8302,7 +8315,6 @@ async fn test_source_filter_empty_vec_normalizes_to_any() -> TestResult {
         "Empty sources vec should be normalized to None"
     );
 
-    // Should have exactly 1 new entry (the /0 for any source)
     let after_create_table = switch
         .client
         .table_dump(SOURCE_FILTER_IPV4_TABLE, false)
@@ -8311,25 +8323,15 @@ async fn test_source_filter_empty_vec_normalizes_to_any() -> TestResult {
 
     assert_eq!(
         after_create_table.entries.len(),
-        baseline_count + 1,
-        "Empty sources should add exactly 1 entry (the /0)"
+        baseline_count,
+        "Empty sources should not add exact source entries"
     );
+    assert!(has_any_source_entry(switch, external_group_ip).await);
 
     // Cleanup
     cleanup_test_group(switch, external_group_ip, &TEST_TAG).await.unwrap();
 
-    // Verify the /0 entry was removed
-    let after_delete_table = switch
-        .client
-        .table_dump(SOURCE_FILTER_IPV4_TABLE, false)
-        .await
-        .expect("Should dump table after delete");
-
-    assert_eq!(
-        after_delete_table.entries.len(),
-        baseline_count,
-        "Source filter entry should be cleaned up after deletion"
-    );
+    assert!(!has_any_source_entry(switch, external_group_ip).await);
 
     cleanup_test_group(switch, internal_group_ip, &TEST_TAG).await
 }
@@ -9125,5 +9127,434 @@ async fn test_tag_validation() -> TestResult {
         .await
         .expect("Reset with non-existent tag should succeed");
 
+    Ok(())
+}
+
+fn encap_from_sled(
+    og_pkt: &packet::Packet,
+    nat_target: &types::ExternalNatTarget,
+    mcast_tag: u8,
+) -> anyhow::Result<packet::Packet> {
+    Ok(common::gen_geneve_packet_with_mcast_tag(
+        L3Endpoint::new(GIMLET_MAC.into(), GIMLET_IP.into()),
+        L3Endpoint::new(
+            Ipv6Addr::from(nat_target.internal_ip)
+                .derive_multicast_mac()
+                .into(),
+            nat_target.internal_ip.into(),
+        ),
+        geneve::GENEVE_UDP_PORT,
+        nat_target.vni.as_u32(),
+        mcast_tag,
+        &self::deparse_without_vlan(og_pkt)?,
+    ))
+}
+
+fn source_pkt(
+    switch: &Switch,
+    group_ip: IpAddr,
+    src_ip: IpAddr,
+) -> packet::Packet {
+    let src_mac = switch.get_port_mac(PhysPort(10)).unwrap();
+    let src_ip = src_ip.to_string();
+    match group_ip {
+        IpAddr::V4(_) => create_ipv4_multicast_packet(
+            group_ip,
+            src_mac,
+            &src_ip,
+            3333,
+            4444,
+            Some(10),
+        ),
+        IpAddr::V6(_) => create_ipv6_multicast_packet(
+            group_ip,
+            src_mac,
+            &src_ip,
+            3333,
+            4444,
+            Some(10),
+        ),
+    }
+}
+
+/// Test that traffic is replicated for groups past index 1024 once 2048
+/// underlay and 2048 external groups are installed.
+///
+/// A packet from a sled goes to the last group, and a packet from an uplink
+/// goes through NAT ingress to the second-to-last group.
+///
+/// The capacity tests in `table_tests.rs` fill the tables without sending
+/// traffic.
+#[tokio::test]
+#[ignore]
+async fn test_encapped_high_index_group_delivered() -> TestResult {
+    const GROUPS: usize = 2048;
+    let switch = &*get_switch().await;
+
+    let ingress = PhysPort(10);
+    let egress1 = PhysPort(15);
+    let egress2 = PhysPort(17);
+    let egress3 = PhysPort(19);
+    let external_members = [
+        (egress1, types::Direction::External),
+        (egress2, types::Direction::External),
+    ];
+    let underlay_members = [(egress3, types::Direction::Underlay)];
+    let base_group: u32 = Ipv4Addr::new(239, 2, 0, 0).into();
+
+    reset_after(switch, &TEST_TAG, async {
+        let mut groups = Vec::with_capacity(GROUPS);
+        for idx in 0..GROUPS {
+            let members: &[_] = if idx == GROUPS - 2 {
+                &underlay_members
+            } else {
+                &external_members
+            };
+            let idx = u16::try_from(idx).unwrap();
+            let underlay_ip = Ipv6Addr::new(
+                ADMIN_LOCAL_MULTICAST_PREFIX,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                idx,
+            );
+            create_test_multicast_group(
+                switch,
+                IpAddr::V6(underlay_ip),
+                Some(&TEST_TAG),
+                members,
+                None,
+                types::ExternalForwarding { vlan_id: None },
+                None,
+            )
+            .await;
+
+            let group_ip = IpAddr::V4((base_group + u32::from(idx)).into());
+            let nat_target = types::ExternalNatTarget {
+                internal_ip: underlay_ip.try_into().unwrap(),
+                ..create_nat_target_ipv4()
+            };
+            create_test_multicast_group(
+                switch,
+                group_ip,
+                Some(&TEST_TAG),
+                &[],
+                Some(nat_target.clone()),
+                types::ExternalForwarding { vlan_id: None },
+                None,
+            )
+            .await;
+            groups.push((group_ip, nat_target));
+        }
+
+        let (sled_group, sled_nat) = &groups[GROUPS - 1];
+        let (nat_group, nat_target) = &groups[GROUPS - 2];
+        let og_pkt = create_ipv4_multicast_packet(
+            *sled_group,
+            switch.get_port_mac(ingress).unwrap(),
+            "192.168.1.5",
+            3333,
+            4444,
+            None,
+        );
+        let ext_pkt =
+            source_pkt(switch, *nat_group, "192.168.1.6".parse().unwrap());
+        let test_pkts = vec![
+            TestPacket {
+                packet: Arc::new(encap_from_sled(&og_pkt, sled_nat, 0)?),
+                port: ingress,
+            },
+            TestPacket { packet: Arc::new(ext_pkt.clone()), port: ingress },
+        ];
+        let mut expected_pkts: Vec<_> = [egress1, egress2]
+            .into_iter()
+            .map(|port| TestPacket {
+                packet: Arc::new(prepare_expected_pkt(
+                    switch, &og_pkt, None, None, port,
+                )),
+                port,
+            })
+            .collect();
+        expected_pkts.push(TestPacket {
+            packet: Arc::new(prepare_expected_pkt(
+                switch,
+                &ext_pkt,
+                None,
+                Some(nat_target),
+                egress3,
+            )),
+            port: egress3,
+        });
+
+        switch.packet_test(test_pkts, expected_pkts)
+    })
+    .await
+}
+
+async fn table_entry_pkts(
+    switch: &Switch,
+    table: &str,
+    keys: &[(&str, IpAddr)],
+) -> anyhow::Result<Option<u64>> {
+    let entries = switch.client.table_counters(table, true).await?.into_inner();
+    entries
+        .iter()
+        .find(|entry| {
+            keys.iter().all(|(name, ip)| {
+                entry.keys.get(*name).and_then(|value| value.parse().ok())
+                    == Some(*ip)
+            })
+        })
+        .map(|entry| {
+            entry.data.pkts.with_context(|| {
+                format!("no packet count in {table} for {keys:?}")
+            })
+        })
+        .transpose()
+}
+
+async fn await_table_entry_pkts(
+    switch: &Switch,
+    table: &str,
+    keys: &[(&str, IpAddr)],
+    expected: u64,
+) -> TestResult {
+    let mut observed = None;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        observed = table_entry_pkts(switch, table, keys).await?;
+        if observed == Some(expected) {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(
+        "{table} entry {keys:?} expected {expected} packets, \
+         observed {observed:?}"
+    ))
+}
+
+async fn create_external_with_underlay(
+    switch: &Switch,
+    underlay_ip: Ipv6Addr,
+    group_ip: IpAddr,
+    members: &[(PhysPort, types::Direction)],
+    vlan: Option<u16>,
+    sources: Option<Vec<types::IpSrc>>,
+) -> types::ExternalNatTarget {
+    create_test_multicast_group(
+        switch,
+        IpAddr::V6(underlay_ip),
+        Some(&TEST_TAG),
+        members,
+        None,
+        types::ExternalForwarding { vlan_id: None },
+        None,
+    )
+    .await;
+
+    let template = match group_ip {
+        IpAddr::V4(_) => create_nat_target_ipv4(),
+        IpAddr::V6(_) => create_nat_target_ipv6(),
+    };
+    let nat_target = types::ExternalNatTarget {
+        internal_ip: underlay_ip.try_into().unwrap(),
+        ..template
+    };
+    create_test_multicast_group(
+        switch,
+        group_ip,
+        Some(&TEST_TAG),
+        &[],
+        Some(nat_target.clone()),
+        types::ExternalForwarding { vlan_id: vlan },
+        sources,
+    )
+    .await;
+    nat_target
+}
+
+async fn run_source_filter_counters_test(
+    switch: &Switch,
+    any_source_group: IpAddr,
+    exact_source_group: IpAddr,
+    any_group_source: &str,
+    allowed_source: &str,
+    unlisted_source: &str,
+) -> TestResult {
+    let ingress = PhysPort(10);
+    let egress1 = PhysPort(15);
+    let egress2 = PhysPort(17);
+    let members = [
+        (egress1, types::Direction::External),
+        (egress2, types::Direction::External),
+    ];
+    let vlan = Some(10);
+    let any_group_source: IpAddr = any_group_source.parse()?;
+    let allowed_source: IpAddr = allowed_source.parse()?;
+    let unlisted_source: IpAddr = unlisted_source.parse()?;
+    let (any_source_table, source_filter_table) = match any_source_group {
+        IpAddr::V4(_) => (ANY_SOURCE_IPV4_TABLE, SOURCE_FILTER_IPV4_TABLE),
+        IpAddr::V6(_) => (ANY_SOURCE_IPV6_TABLE, SOURCE_FILTER_IPV6_TABLE),
+    };
+
+    let any_source_nat = create_external_with_underlay(
+        switch,
+        "ff04::2:1".parse()?,
+        any_source_group,
+        &members,
+        vlan,
+        None,
+    )
+    .await;
+    let exact_source_nat = create_external_with_underlay(
+        switch,
+        "ff04::2:2".parse()?,
+        exact_source_group,
+        &members,
+        vlan,
+        Some(vec![types::IpSrc::Exact(allowed_source)]),
+    )
+    .await;
+
+    let any_source_og_pkt =
+        source_pkt(switch, any_source_group, any_group_source);
+    let allowed_og_pkt = source_pkt(switch, exact_source_group, allowed_source);
+    let unlisted_og_pkt =
+        source_pkt(switch, exact_source_group, unlisted_source);
+
+    let test_pkts = vec![
+        TestPacket {
+            packet: Arc::new(encap_from_sled(
+                &any_source_og_pkt,
+                &any_source_nat,
+                0,
+            )?),
+            port: ingress,
+        },
+        TestPacket {
+            packet: Arc::new(encap_from_sled(
+                &allowed_og_pkt,
+                &exact_source_nat,
+                0,
+            )?),
+            port: ingress,
+        },
+        TestPacket {
+            packet: Arc::new(encap_from_sled(
+                &unlisted_og_pkt,
+                &exact_source_nat,
+                0,
+            )?),
+            port: ingress,
+        },
+    ];
+    let expected_pkts = [&any_source_og_pkt, &allowed_og_pkt]
+        .into_iter()
+        .flat_map(|og_pkt| {
+            [egress1, egress2].into_iter().map(move |port| TestPacket {
+                packet: Arc::new(prepare_expected_pkt(
+                    switch, og_pkt, vlan, None, port,
+                )),
+                port,
+            })
+        })
+        .collect();
+
+    let any_source_keys = [("dst_addr", any_source_group)];
+    let allowed_keys =
+        [("src_addr", allowed_source), ("dst_addr", exact_source_group)];
+    let unlisted_keys =
+        [("src_addr", unlisted_source), ("dst_addr", exact_source_group)];
+
+    let any_source_baseline =
+        table_entry_pkts(switch, any_source_table, &any_source_keys)
+            .await?
+            .with_context(|| {
+                format!("no {any_source_table} entry for {any_source_group}")
+            })?;
+    let allowed_baseline =
+        table_entry_pkts(switch, source_filter_table, &allowed_keys)
+            .await?
+            .with_context(|| {
+                format!("no {source_filter_table} entry for {allowed_keys:?}")
+            })?;
+    anyhow::ensure!(
+        table_entry_pkts(switch, source_filter_table, &unlisted_keys)
+            .await?
+            .is_none(),
+        "unexpected {source_filter_table} entry for {unlisted_keys:?}"
+    );
+    let filtered_baseline =
+        switch.get_counter("multicast_src_filtered", None).await?;
+
+    switch.packet_test(test_pkts, expected_pkts)?;
+
+    check_counter_incremented(
+        switch,
+        "multicast_src_filtered",
+        filtered_baseline,
+        1,
+        None,
+    )
+    .await?;
+    await_table_entry_pkts(
+        switch,
+        any_source_table,
+        &any_source_keys,
+        any_source_baseline + 1,
+    )
+    .await?;
+    await_table_entry_pkts(
+        switch,
+        source_filter_table,
+        &allowed_keys,
+        allowed_baseline + 1,
+    )
+    .await?;
+    anyhow::ensure!(
+        table_entry_pkts(switch, source_filter_table, &unlisted_keys)
+            .await?
+            .is_none(),
+        "filtered source created a {source_filter_table} entry for \
+         {unlisted_keys:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mcast_source_filter_counters() -> TestResult {
+    let switch = &*get_switch().await;
+
+    for (any_source_group, exact_source_group, sources) in [
+        (
+            IpAddr::V4(MULTICAST_TEST_IPV4),
+            IpAddr::V4(MULTICAST_TEST_IPV4_SSM),
+            ["10.1.1.1", "192.168.1.5", "192.168.1.6"],
+        ),
+        (
+            IpAddr::V6(MULTICAST_TEST_IPV6),
+            IpAddr::V6(MULTICAST_TEST_IPV6_SSM),
+            ["2001:db8::99", "2001:db8::1", "2001:db8::2"],
+        ),
+    ] {
+        let [any_group_source, allowed_source, unlisted_source] = sources;
+        reset_after(
+            switch,
+            &TEST_TAG,
+            run_source_filter_counters_test(
+                switch,
+                any_source_group,
+                exact_source_group,
+                any_group_source,
+                allowed_source,
+                unlisted_source,
+            ),
+        )
+        .await?;
+    }
     Ok(())
 }

@@ -1051,7 +1051,7 @@ mod chaos_tests {
             },
             *,
         },
-        table::mcast::mcast_nat,
+        table::mcast::{mcast_nat, mcast_src_filter},
         types::DpdError,
     };
 
@@ -1102,10 +1102,12 @@ mod chaos_tests {
             TableType::McastIpv6,
             TableType::RouteIpv4Mcast,
             TableType::McastIpv4SrcFilter,
+            TableType::McastIpv4AnySource,
             TableType::NatIngressIpv4Mcast,
             TableType::RouteIpv6Mcast,
             TableType::McastEgressDecapPorts,
             TableType::McastIpv6SrcFilter,
+            TableType::McastIpv6AnySource,
             TableType::NatIngressIpv6Mcast,
         ] {
             switch.table_add(table).unwrap();
@@ -1329,22 +1331,35 @@ mod chaos_tests {
         switch: &Switch,
         group_ip: IpAddr,
     ) -> BTreeSet<String> {
-        let dump = match group_ip {
-            IpAddr::V4(_) => {
-                table::mcast::mcast_src_filter::ipv4_table_dump(switch, false)
-            }
-            IpAddr::V6(_) => {
-                table::mcast::mcast_src_filter::ipv6_table_dump(switch, false)
-            }
-        }
-        .unwrap();
-
+        let (exact, any, width, wildcard) = match group_ip {
+            IpAddr::V4(_) => (
+                mcast_src_filter::ipv4_table_dump(switch, false).unwrap(),
+                mcast_src_filter::any_ipv4_table_dump(switch, false).unwrap(),
+                32,
+                "0.0.0.0/0",
+            ),
+            IpAddr::V6(_) => (
+                mcast_src_filter::ipv6_table_dump(switch, false).unwrap(),
+                mcast_src_filter::any_ipv6_table_dump(switch, false).unwrap(),
+                128,
+                "::/0",
+            ),
+        };
         let address = group_ip.to_string();
-        dump.entries
+        let mut prefixes: BTreeSet<_> = exact
+            .entries
             .into_iter()
             .filter(|entry| entry.keys.get("dst_addr") == Some(&address))
-            .map(|entry| entry.keys["src_addr"].clone())
-            .collect()
+            .map(|entry| format!("{}/{width}", entry.keys["src_addr"]))
+            .collect();
+        if any
+            .entries
+            .iter()
+            .any(|entry| entry.keys.get("dst_addr") == Some(&address))
+        {
+            prefixes.insert(wildcard.to_string());
+        }
+        prefixes
     }
 
     fn external_tables(group_ip: IpAddr) -> (TableType, TableType, TableType) {
@@ -1359,6 +1374,13 @@ mod chaos_tests {
                 TableType::McastIpv6SrcFilter,
                 TableType::NatIngressIpv6Mcast,
             ),
+        }
+    }
+
+    fn any_source_table(group_ip: IpAddr) -> TableType {
+        match group_ip {
+            IpAddr::V4(_) => TableType::McastIpv4AnySource,
+            IpAddr::V6(_) => TableType::McastIpv6AnySource,
         }
     }
 
@@ -1837,6 +1859,7 @@ mod chaos_tests {
         {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, underlay_key) = install_underlay_group(&switch);
             let (target_ip, target_key) = install_underlay_group_at(
@@ -1862,11 +1885,13 @@ mod chaos_tests {
             let stored_sources = source_filter_prefixes(&switch, external_ip);
             let stored_route = route_action(&switch, external_ip);
 
-            switch.asic_hdl.inject_table_faults(
-                source_table,
-                TableOp::EntryAdd,
-                CallRange::starting_at(1),
-            );
+            for table in [source_table, wildcard_table] {
+                switch.asic_hdl.inject_table_faults(
+                    table,
+                    TableOp::EntryAdd,
+                    CallRange::starting_at(1),
+                );
+            }
             let update = || MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
                     nat_target: NatTarget {
@@ -1911,7 +1936,9 @@ mod chaos_tests {
             let listed = get_range(&switch, None, 1, Some(tag)).unwrap();
             assert_eq!(serde_json::to_value(&listed[0]).unwrap(), stored);
 
-            switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryAdd);
+            for table in [source_table, wildcard_table] {
+                switch.asic_hdl.clear_table_faults(table, TableOp::EntryAdd);
+            }
             let repaired = get_range(&switch, None, 3, None)
                 .unwrap()
                 .into_iter()
@@ -1973,6 +2000,7 @@ mod chaos_tests {
         ] {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, _) = install_underlay_group(&switch);
             let nat_target = external_nat_target(external_ip, underlay_ip);
@@ -2005,10 +2033,15 @@ mod chaos_tests {
             switch.asic_hdl.inject_table_faults(
                 source_table,
                 TableOp::EntryDel,
-                CallRange::starting_at(2),
+                CallRange::starting_at(1),
             );
             switch.asic_hdl.inject_table_faults(
-                source_table,
+                wildcard_table,
+                TableOp::EntryDel,
+                CallRange::starting_at(1),
+            );
+            switch.asic_hdl.inject_table_faults(
+                wildcard_table,
                 TableOp::EntryUpdate,
                 CallRange::nth(1),
             );
@@ -2026,7 +2059,8 @@ mod chaos_tests {
             )
             .unwrap_err();
             assert!(matches!(err, DpdError::Unwind { .. }), "{err:?}");
-            assert_eq!(table_usage(&switch, source_table).0, 2);
+            assert_eq!(table_usage(&switch, source_table).0, 1);
+            assert_eq!(table_usage(&switch, wildcard_table).0, 1);
 
             let res = if del {
                 del_group(&switch, external_ip, tag)
@@ -2045,7 +2079,8 @@ mod chaos_tests {
                 nat_target_addr(&switch, external_ip),
                 (!del).then(|| Ipv6Addr::from(underlay_ip).to_string()),
             );
-            assert_eq!(table_usage(&switch, source_table).0, 2);
+            assert_eq!(table_usage(&switch, source_table).0, 1);
+            assert_eq!(table_usage(&switch, wildcard_table).0, 1);
             {
                 let mcast = switch.mcast.lock().unwrap();
                 assert_eq!(
@@ -2069,6 +2104,9 @@ mod chaos_tests {
             }
 
             switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryDel);
+            switch
+                .asic_hdl
+                .clear_table_faults(wildcard_table, TableOp::EntryDel);
             if del {
                 del_group(&switch, external_ip, tag).unwrap();
                 assert_eq!(table_usage(&switch, source_table).0, 0);
@@ -3641,8 +3679,8 @@ mod chaos_tests {
             for full in [false, true] {
                 let (switch, logs) = chaos_switch(Config::default());
                 let external_ip: IpAddr = external_ip.parse().unwrap();
-                let (route_table, source_table, nat_table) =
-                    external_tables(external_ip);
+                let (route_table, _, nat_table) = external_tables(external_ip);
+                let wildcard_table = any_source_table(external_ip);
                 let old_target = external_nat_target(
                     external_ip,
                     "ff04::123".parse().unwrap(),
@@ -3665,7 +3703,7 @@ mod chaos_tests {
                 .unwrap();
 
                 if full {
-                    for table in [route_table, source_table, nat_table] {
+                    for table in [route_table, wildcard_table, nat_table] {
                         let mut table = switch.table_get(table).unwrap();
                         table.usage.size = table.usage.occupancy;
                     }
@@ -3713,7 +3751,7 @@ mod chaos_tests {
                             "vni": new_target.vni.as_u32().to_string(),
                         })
                     );
-                    for table in [route_table, source_table, nat_table] {
+                    for table in [route_table, wildcard_table, nat_table] {
                         assert_eq!(table_usage(&switch, table).0, 1, "{table}");
                     }
                 }
@@ -3742,9 +3780,9 @@ mod chaos_tests {
                         &switch, group, nat_target,
                     )
                     .unwrap();
-                    table::mcast::mcast_src_filter::set_ipv4_entry(
+                    mcast_src_filter::set_ipv4_entry(
                         &switch,
-                        oxnet::Ipv4Net::host_net(src),
+                        mcast_src_filter::Source::Exact(src),
                         group,
                     )
                     .unwrap();
@@ -3760,9 +3798,9 @@ mod chaos_tests {
                         &switch, group, nat_target,
                     )
                     .unwrap();
-                    table::mcast::mcast_src_filter::set_ipv6_entry(
+                    mcast_src_filter::set_ipv6_entry(
                         &switch,
-                        oxnet::Ipv6Net::host_net(src),
+                        mcast_src_filter::Source::Exact(src),
                         group,
                     )
                     .unwrap();
@@ -4442,6 +4480,8 @@ mod chaos_tests {
             TableType::RouteIpv4Mcast,
             TableType::McastIpv4SrcFilter,
             TableType::McastIpv6SrcFilter,
+            TableType::McastIpv4AnySource,
+            TableType::McastIpv6AnySource,
             TableType::NatIngressIpv4Mcast,
             TableType::NatIngressIpv6Mcast,
         ];
@@ -4485,7 +4525,8 @@ mod chaos_tests {
     #[test]
     fn test_del_external_nat_failure_keeps_underlay_vlan() {
         let external_ip: IpAddr = "239.1.2.3".parse().unwrap();
-        let (_, source_table, nat_table) = external_tables(external_ip);
+        let (_, _, nat_table) = external_tables(external_ip);
+        let wildcard_table = any_source_table(external_ip);
         let mut config = Config::default();
         config.asic_config.table_entry_del.values.insert(nat_table, 1.0);
 
@@ -4510,7 +4551,7 @@ mod chaos_tests {
         let before_decap =
             table_usage(&switch, TableType::McastEgressDecapPorts);
         assert_eq!(before_decap, (1, 1, 0, 1));
-        let before_filters = table_usage(&switch, source_table);
+        let before_filters = table_usage(&switch, wildcard_table);
         assert_eq!(before_filters.0, 1);
 
         let err = del_group(&switch, external_ip, tag).unwrap_err();
@@ -4523,7 +4564,7 @@ mod chaos_tests {
         );
         assert_eq!(table_usage(&switch, nat_table), (1, 1, 0, 1));
         assert_eq!(
-            table_usage(&switch, source_table),
+            table_usage(&switch, wildcard_table),
             before_filters,
             "source filters changed after the NAT delete failed"
         );

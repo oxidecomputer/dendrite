@@ -54,12 +54,14 @@ use dpd_types::mcast::{
     UnderlayMulticastIpv6,
 };
 use nonempty::NonEmpty;
-use oxnet::{Ipv4Net, Ipv6Net};
 use slog::{debug, error, warn};
 
 use crate::{
     Switch, table,
-    table::mcast::mcast_egress::{PortBitmap, decap_port_index},
+    table::mcast::{
+        mcast_egress::{PortBitmap, decap_port_index},
+        mcast_src_filter::Source,
+    },
     types::{DpdError, DpdResult, after_unwind},
 };
 
@@ -1007,15 +1009,15 @@ fn source_difference(
 
 #[derive(Clone, Copy)]
 enum SourceFilterKey {
-    V4 { group: Ipv4Addr, prefix: Ipv4Net },
-    V6 { group: Ipv6Addr, prefix: Ipv6Net },
+    V4 { group: Ipv4Addr, source: Source<Ipv4Addr> },
+    V6 { group: Ipv6Addr, source: Source<Ipv6Addr> },
 }
 
 impl SourceFilterKey {
     /// Pair a group address with a source as a source-filter table key.
     ///
-    /// `IpSrc::Any` converts into the family's `/0` prefix (generic); an
-    /// exact source becomes a host prefix.
+    /// `IpSrc::Any` maps to the group's any-source entry; an exact source
+    /// maps to an `(S,G)` entry.
     ///
     /// # Errors
     ///
@@ -1023,19 +1025,17 @@ impl SourceFilterKey {
     /// differs from `group_ip`'s.
     fn new(group_ip: IpAddr, source: IpSrc) -> DpdResult<Self> {
         match (group_ip, source) {
-            (IpAddr::V4(group), IpSrc::Any) => Ok(Self::V4 {
-                group,
-                prefix: Ipv4Net::new_unchecked(Ipv4Addr::UNSPECIFIED, 0),
-            }),
-            (IpAddr::V4(group), IpSrc::Exact(IpAddr::V4(addr))) => {
-                Ok(Self::V4 { group, prefix: Ipv4Net::host_net(addr) })
+            (IpAddr::V4(group), IpSrc::Any) => {
+                Ok(Self::V4 { group, source: Source::Any })
             }
-            (IpAddr::V6(group), IpSrc::Any) => Ok(Self::V6 {
-                group,
-                prefix: Ipv6Net::new_unchecked(Ipv6Addr::UNSPECIFIED, 0),
-            }),
+            (IpAddr::V4(group), IpSrc::Exact(IpAddr::V4(addr))) => {
+                Ok(Self::V4 { group, source: Source::Exact(addr) })
+            }
+            (IpAddr::V6(group), IpSrc::Any) => {
+                Ok(Self::V6 { group, source: Source::Any })
+            }
             (IpAddr::V6(group), IpSrc::Exact(IpAddr::V6(addr))) => {
-                Ok(Self::V6 { group, prefix: Ipv6Net::host_net(addr) })
+                Ok(Self::V6 { group, source: Source::Exact(addr) })
             }
             (_, IpSrc::Exact(source)) => Err(DpdError::Invalid(format!(
                 "source {source} does not match multicast group address \
@@ -1047,11 +1047,11 @@ impl SourceFilterKey {
     /// Set this key's entry in the source-filter table.
     fn set(self, s: &Switch) -> DpdResult<()> {
         match self {
-            Self::V4 { group, prefix } => {
-                table::mcast::mcast_src_filter::set_ipv4_entry(s, prefix, group)
+            Self::V4 { group, source } => {
+                table::mcast::mcast_src_filter::set_ipv4_entry(s, source, group)
             }
-            Self::V6 { group, prefix } => {
-                table::mcast::mcast_src_filter::set_ipv6_entry(s, prefix, group)
+            Self::V6 { group, source } => {
+                table::mcast::mcast_src_filter::set_ipv6_entry(s, source, group)
             }
         }
     }
@@ -1059,14 +1059,14 @@ impl SourceFilterKey {
     /// Clear this key's entry from the source-filter table.
     fn clear(self, s: &Switch) -> DpdResult<()> {
         match self {
-            Self::V4 { group, prefix } => {
+            Self::V4 { group, source } => {
                 table::mcast::mcast_src_filter::clear_ipv4_entry(
-                    s, prefix, group,
+                    s, source, group,
                 )
             }
-            Self::V6 { group, prefix } => {
+            Self::V6 { group, source } => {
                 table::mcast::mcast_src_filter::clear_ipv6_entry(
-                    s, prefix, group,
+                    s, source, group,
                 )
             }
         }
@@ -1104,11 +1104,11 @@ fn remove_unwanted_source_filters(
     let mut ipv6_sources = BTreeSet::new();
     for source in sources.iter() {
         match SourceFilterKey::new(group_ip, source)? {
-            SourceFilterKey::V4 { prefix, .. } => {
-                ipv4_sources.insert(prefix);
+            SourceFilterKey::V4 { source, .. } => {
+                ipv4_sources.insert(source);
             }
-            SourceFilterKey::V6 { prefix, .. } => {
-                ipv6_sources.insert(prefix);
+            SourceFilterKey::V6 { source, .. } => {
+                ipv6_sources.insert(source);
             }
         }
     }
@@ -1634,7 +1634,30 @@ fn update_external_tables(
 
     // `?` exits only the closure. Rollback uses the writes recorded as
     // they were attempted.
+    //
+    // Updates prune unwanted source entries before installing new ones.
+    //
+    // A widening (exact -> any translation) with the same NAT target and VLAN
+    // installs the any-source entry first to avoid a gap for already-allowed,
+    // flowing traffic.
+    //
+    // With a forwarding change in the same request, we prune first,
+    // preventing newly permissible traffic from using the old NAT target or
+    // VLAN.
+    let source_only_widening = matches!(new_sources, SourceFilter::Any)
+        && !matches!(old_sources, SourceFilter::Any)
+        && group_entry.nat_target() == Some(new_nat_target)
+        && group_entry.vlan_id() == new_vlan_id;
+    let mut set_new_sources = || {
+        new_sources.iter().try_for_each(|source| {
+            attempted_sources += 1;
+            set_source_filter(s, group_ip, source)
+        })
+    };
     let res = (|| {
+        if source_only_widening {
+            set_new_sources()?;
+        }
         remove_unwanted_source_filters(s, group_ip, old_sources, new_sources)?;
         set_external_route(s, group_ip, new_vlan_id)?;
         if let Some(update) = target_bitmap {
@@ -1651,10 +1674,10 @@ fn update_external_tables(
             attempted_stale = Some(group);
             ensure_bitmap_vlan(s, group, None)?;
         }
-        new_sources.iter().try_for_each(|source| {
-            attempted_sources += 1;
-            set_source_filter(s, group_ip, source)
-        })
+        if source_only_widening {
+            return Ok(());
+        }
+        set_new_sources()
     })();
 
     let Err(e) = res else { return Ok(()) };
