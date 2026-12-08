@@ -35,17 +35,15 @@
 //! ```text
 //! $ swadm multicast add 232.123.45.99 -i ff04::1 \
 //!     --member rear0/0:underlay --member qsfp0/0:external \
-//!     -m 33:33:00:00:00:01 -v 77 --vlan 10 -s 10.0.0.1 -s 10.0.0.2 \
-//!     -t oxide-demo
-//! $ swadm multicast add 224.0.1.50 -i ff04::2 \
-//!     -m 33:33:00:00:00:02 -v 88 -t oxide-demo
+//!     -v 77 --vlan 10 -s 10.0.0.1 -s 10.0.0.2 -t oxide-demo
+//! $ swadm multicast add 224.0.1.50 -i ff04::2 -v 88 -t oxide-demo
 //! ```
 //!
 //! ```text
 //! $ swadm multicast list -t oxide-demo
 //! Group IP       Kind      Ext Group ID  UL Group ID  Tag         Detail
-//! 224.0.1.50     external  65532         -            oxide-demo  nat=ff04::2 mac=33:33:00:00:00:02 vni=88 vlan=- src=any
-//! 232.123.45.99  external  65534         -            oxide-demo  nat=ff04::1 mac=33:33:00:00:00:01 vni=77 vlan=10 src=10.0.0.1,10.0.0.2
+//! 224.0.1.50     external  65532         -            oxide-demo  nat=ff04::2 mac=01:00:5e:00:01:32 vni=88 vlan=- src=any
+//! 232.123.45.99  external  65534         -            oxide-demo  nat=ff04::1 mac=01:00:5e:7b:2d:63 vni=77 vlan=10 src=10.0.0.1,10.0.0.2
 //! ff04::1        underlay  65534         65533        oxide-demo  rear0/0(underlay) qsfp0/0(external)
 //! ff04::2        underlay  65532         65531        oxide-demo  -
 //! ```
@@ -56,7 +54,7 @@
 //! Kind:               external
 //! External group ID:  65534
 //! Tag:                oxide-demo
-//! NAT target:         ff04::1 (mac 33:33:00:00:00:01, vni 77)
+//! NAT target:         ff04::1 (mac 01:00:5e:7b:2d:63, vni 77)
 //! VLAN:               10
 //! Sources:            10.0.0.1,10.0.0.2
 //! ```
@@ -97,6 +95,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
 use colored::Colorize;
 use futures::stream::{StreamExt, TryStreamExt};
+use oxnet::MulticastMac;
 use tabwriter::TabWriter;
 
 use common::network::{MacAddr, Vni};
@@ -184,7 +183,8 @@ pub enum Multicast {
 
 #[derive(Debug, Args)]
 pub struct AddArgs {
-    /// External group address (IPv4, or IPv6 outside `ff04::/64`).
+    /// External group address (IPv4, or IPv6 outside `ff04::/64`). The NAT
+    /// target's inner MAC is derived from this address (RFC 1112, RFC 2464).
     group_ip: ExternalMulticastIp,
     /// Underlay group address, within `ff04::/64`; the NAT target's internal
     /// address.
@@ -199,9 +199,6 @@ pub struct AddArgs {
     /// When re-running `add` for an existing pair, pass the same members again.
     #[clap(long = "member")]
     members: Vec<MemberArg>,
-    /// Inner MAC address for the NAT target.
-    #[clap(short = 'm', long = "mac")]
-    inner_mac: MacAddr,
     /// Geneve VNI for the NAT target.
     #[clap(short = 'v', long)]
     vni: Vni,
@@ -688,16 +685,7 @@ async fn multicast_list(
 }
 
 async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
-    let AddArgs {
-        group_ip,
-        underlay,
-        members,
-        inner_mac,
-        vni,
-        vlan,
-        sources,
-        tag,
-    } = args;
+    let AddArgs { group_ip, underlay, members, vni, vlan, sources, tag } = args;
     let tag = tag_or_client_default(client, tag)?;
     let source_entries =
         sources.into_iter().map(SourceEntry::Exact).collect::<Vec<_>>();
@@ -729,7 +717,10 @@ async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
         internal_forwarding: types::ExternalInternalForwarding {
             nat_target: types::ExternalNatTarget {
                 internal_ip: underlay,
-                inner_mac: inner_mac.into(),
+                inner_mac: MacAddr::from(
+                    IpAddr::from(group_ip).derive_multicast_mac(),
+                )
+                .into(),
                 vni,
             },
         },
@@ -1067,7 +1058,7 @@ mod tests {
             internal_forwarding: types::ExternalInternalForwarding {
                 nat_target: types::ExternalNatTarget {
                     internal_ip: "ff04::1".parse()?,
-                    inner_mac: "11:22:33:44:55:66".parse::<MacAddr>()?.into(),
+                    inner_mac: "01:00:5e:7b:2d:63".parse::<MacAddr>()?.into(),
                     vni: Vni::new(77)?,
                 },
             },
@@ -1152,7 +1143,6 @@ mod tests {
                     group_ip,
                     underlay: "ff04::1".parse()?,
                     members: vec![],
-                    inner_mac: "11:22:33:44:55:66".parse()?,
                     vni: Vni::new(77)?,
                     vlan: None,
                     sources: source.into_iter().collect(),
