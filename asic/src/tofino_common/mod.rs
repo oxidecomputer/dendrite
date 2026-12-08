@@ -65,6 +65,12 @@ fn table_name(type_: TableType) -> &'static str {
         TableType::McastIpv6SrcFilter => {
             "pipe.Ingress.mcast_ingress.mcast_source_filter_ipv6"
         }
+        TableType::McastIpv4AnySource => {
+            "pipe.Ingress.mcast_ingress.mcast_any_source_ipv4"
+        }
+        TableType::McastIpv6AnySource => {
+            "pipe.Ingress.mcast_ingress.mcast_any_source_ipv6"
+        }
         TableType::NatIngressIpv4Mcast => {
             "pipe.Ingress.nat_ingress.ingress_ipv4_mcast"
         }

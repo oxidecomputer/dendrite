@@ -337,6 +337,12 @@ pub fn get_entries(
         TableType::McastIpv6SrcFilter => {
             mcast::mcast_src_filter::ipv6_table_dump(switch, from_hardware)
         }
+        TableType::McastIpv4AnySource => {
+            mcast::mcast_src_filter::any_ipv4_table_dump(switch, from_hardware)
+        }
+        TableType::McastIpv6AnySource => {
+            mcast::mcast_src_filter::any_ipv6_table_dump(switch, from_hardware)
+        }
         TableType::NatIngressIpv4Mcast => {
             mcast::mcast_nat::ipv4_table_dump(switch, from_hardware)
         }
@@ -421,6 +427,12 @@ pub fn get_counters(
         }
         TableType::McastIpv6SrcFilter => {
             mcast::mcast_src_filter::ipv6_counter_fetch(switch, force_sync)
+        }
+        TableType::McastIpv4AnySource => {
+            mcast::mcast_src_filter::any_ipv4_counter_fetch(switch, force_sync)
+        }
+        TableType::McastIpv6AnySource => {
+            mcast::mcast_src_filter::any_ipv6_counter_fetch(switch, force_sync)
         }
         TableType::NatIngressIpv4Mcast => {
             mcast::mcast_nat::ipv4_counter_fetch(switch, force_sync)

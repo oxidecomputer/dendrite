@@ -16,10 +16,44 @@ const int IPV4_ARP_SIZE                 =  512; // arp cache
 const int IPV6_NEIGHBOR_SIZE            =  512; // ipv6 neighbor cache
 const int SWITCH_IPV4_ADDRS_SIZE        =  512; // ipv4 addrs assigned to our ports
 const int SWITCH_IPV6_ADDRS_SIZE        =  512; // ipv6 addrs assigned to our ports
-const int IPV4_MULTICAST_TABLE_SIZE     = 1024; // multicast routing table(s) for IPv4
-const int IPV6_MULTICAST_TABLE_SIZE     = 1024; // multicast routing table(s) for IPv6
-const int MCAST_SOURCE_FILTER_IPV4_SIZE = 1024; // source filter size for IPv4
-const int MCAST_SOURCE_FILTER_IPV6_SIZE = 1024; // source filter size for IPv6
+
+// ASM and SSM share the external group capacity in each IP address family.
+const int IPV4_EXTERNAL_MULTICAST_GROUPS = 8192;
+const int IPV6_EXTERNAL_MULTICAST_GROUPS = 4096;
+
+// Each external group maps to a distinct IPv6 underlay address. Size
+// replication and decap for the IPv4 and IPv6 external groups combined.
+const int IPV6_UNDERLAY_MULTICAST_GROUPS =
+    IPV4_EXTERNAL_MULTICAST_GROUPS + IPV6_EXTERNAL_MULTICAST_GROUPS;
+
+// The IPv6 route table also needs a slot for each external IPv6 address.
+const int IPV6_MULTICAST_ROUTE_TABLE_SIZE =
+    IPV6_UNDERLAY_MULTICAST_GROUPS + IPV6_EXTERNAL_MULTICAST_GROUPS;
+
+// Each multicast table must accept its declared number of entries.
+// The capacity tests check the reported size and fill the tables.
+// dpd returns HTTP 507 on new inserts once occupancy reaches the
+// size reported by BF-RT.
+//
+// These exact-match SRAM tables use cuckoo hashing. p4c's default
+// sizing heuristic uses four independent ways to fit about 90% of
+// entries without moving others. An insert can fail with free slots
+// available, and the SDE can reserve one or two slots for atomic
+// updates.
+//
+// Use @ways and @pack to leave spare physical slots at the declared
+// sizes. @ways sets the number of independent hash lookups (p4c
+// ignores values > 8), and @pack controls the entries per wide table
+// word. A way can span multiple 1024-word SRAM blocks.
+//
+// See:
+// - https://github.com/p4lang/p4c/blob/a19f1c3d85a867a6288fd983f7bad505ac47d728/backends/tofino/bf-p4c/mau/resource_estimate.cpp#L534-L569
+// - https://github.com/p4lang/p4c/blob/a19f1c3d85a867a6288fd983f7bad505ac47d728/backends/tofino/bf-p4c/mau/resource_estimate.h#L31
+// - https://github.com/p4lang/p4c/blob/a19f1c3d85a867a6288fd983f7bad505ac47d728/backends/tofino/bf-p4c/common/pragma/pragmas.cpp#L821-L833
+// - https://github.com/barefootnetworks/Open-Tofino/blob/5b6ef19873698fc7d9c49cb33fd54c5fca2ecadd/include/bf_rt/bf_rt_table.h#L606-L610
+
+const int MCAST_SOURCE_FILTER_IPV4_SIZE = 4096; // source filter size for IPv4
+const int MCAST_SOURCE_FILTER_IPV6_SIZE = 2048; // source filter size for IPv6
 const int ATTACHED_SUBNETS_V4_SIZE      =  512; // external subnets mapped to instances
 const int ATTACHED_SUBNETS_V6_SIZE      =  512; // external subnets mapped to instances
 

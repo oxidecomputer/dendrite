@@ -48,6 +48,8 @@ pub enum TableType {
     McastIpv6,
     McastIpv4SrcFilter,
     McastIpv6SrcFilter,
+    McastIpv4AnySource,
+    McastIpv6AnySource,
     NatIngressIpv4Mcast,
     NatIngressIpv6Mcast,
     PortMacAddressMcast,
@@ -80,6 +82,8 @@ pub fn get_table_types() -> Vec<TableType> {
         TableType::McastIpv6,
         TableType::McastIpv4SrcFilter,
         TableType::McastIpv6SrcFilter,
+        TableType::McastIpv4AnySource,
+        TableType::McastIpv6AnySource,
         TableType::NatIngressIpv4Mcast,
         TableType::NatIngressIpv6Mcast,
         TableType::PortMacAddressMcast,
@@ -148,6 +152,12 @@ impl fmt::Display for TableType {
                 }
                 TableType::McastIpv6SrcFilter => {
                     "Ingress.mcast_ingress.mcast_source_filter_ipv6".to_string()
+                }
+                TableType::McastIpv4AnySource => {
+                    "Ingress.mcast_ingress.mcast_any_source_ipv4".to_string()
+                }
+                TableType::McastIpv6AnySource => {
+                    "Ingress.mcast_ingress.mcast_any_source_ipv6".to_string()
                 }
                 TableType::NatIngressIpv4Mcast => {
                     "Ingress.nat_ingress.ingress_ipv4_mcast".to_string()
@@ -224,6 +234,14 @@ impl TryFrom<&str> for TableType {
 
             "ingress.mcast_ingress.mcast_source_filter_ipv6" => {
                 Ok(TableType::McastIpv6SrcFilter)
+            }
+
+            "ingress.mcast_ingress.mcast_any_source_ipv4" => {
+                Ok(TableType::McastIpv4AnySource)
+            }
+
+            "ingress.mcast_ingress.mcast_any_source_ipv6" => {
+                Ok(TableType::McastIpv6AnySource)
             }
 
             "ingress.nat_ingress.ingress_ipv4_mcast" => {

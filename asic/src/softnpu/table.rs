@@ -53,10 +53,12 @@ impl Table {
                 TableType::McastIpv6 => {
                     Some(crate::softnpu::mcast::MCAST_REPLICATION_V6_TABLE)
                 }
-                TableType::McastIpv4SrcFilter => {
+                TableType::McastIpv4SrcFilter
+                | TableType::McastIpv4AnySource => {
                     Some("ingress.mcast.mcast_source_filter_v4")
                 }
-                TableType::McastIpv6SrcFilter => {
+                TableType::McastIpv6SrcFilter
+                | TableType::McastIpv6AnySource => {
                     Some("ingress.mcast.mcast_source_filter_v6")
                 }
                 TableType::NatIngressIpv4Mcast => {
@@ -188,6 +190,8 @@ impl TableOps<Handle> for Table {
             | TableType::McastIpv6
             | TableType::McastIpv4SrcFilter
             | TableType::McastIpv6SrcFilter
+            | TableType::McastIpv4AnySource
+            | TableType::McastIpv6AnySource
             | TableType::McastEgressDecapPorts
             | TableType::McastEgressPortMapping
             | TableType::PortMacAddressMcast
@@ -556,7 +560,9 @@ impl TableOps<Handle> for Table {
             }
             // Multicast source filters: no action parameters.
             (TableType::McastIpv4SrcFilter, "allow_source_mcastv4")
-            | (TableType::McastIpv6SrcFilter, "allow_source_mcastv6") => {
+            | (TableType::McastIpv6SrcFilter, "allow_source_mcastv6")
+            | (TableType::McastIpv4AnySource, "allow_any_mcastv4")
+            | (TableType::McastIpv6AnySource, "allow_any_mcastv6") => {
                 ("allow_source", Vec::new())
             }
             // Multicast egress decap: see `pack_decap_bitmap`.
@@ -921,14 +927,28 @@ fn keyset_data(match_data: Vec<MatchEntryField>, table: TableType) -> Vec<u8> {
                         buf.reverse();
                         keyset_data.extend_from_slice(&buf);
                     }
-                    // Multicast source filter exact keys: inner dst =>
-                    // bit<32> or bit<128>. The LPM src key is handled
-                    // in the LPM branch.
-                    TableType::McastIpv4SrcFilter => {
+                    TableType::McastIpv4SrcFilter if m.name == "src_addr" => {
+                        serialize_value_type_be(&x, &mut data);
+                        keyset_data.extend_from_slice(&data[data.len() - 4..]);
+                        keyset_data.push(32);
+                    }
+                    TableType::McastIpv6SrcFilter if m.name == "src_addr" => {
+                        serialize_value_type_be(&x, &mut keyset_data);
+                        keyset_data.push(128);
+                    }
+                    TableType::McastIpv4SrcFilter
+                    | TableType::McastIpv4AnySource => {
+                        if table == TableType::McastIpv4AnySource {
+                            keyset_data.extend_from_slice(&[0; 5]);
+                        }
                         serialize_value_type(&x, &mut data);
                         keyset_data.extend_from_slice(&data[..4]);
                     }
-                    TableType::McastIpv6SrcFilter => {
+                    TableType::McastIpv6SrcFilter
+                    | TableType::McastIpv6AnySource => {
+                        if table == TableType::McastIpv6AnySource {
+                            keyset_data.extend_from_slice(&[0; 17]);
+                        }
                         let mut buf = Vec::new();
                         serialize_value_type(&x, &mut buf);
                         buf.reverse();
@@ -968,12 +988,6 @@ fn keyset_data(match_data: Vec<MatchEntryField>, table: TableType) -> Vec<u8> {
                         serialize_value_type_be(&x.prefix, &mut data);
                         keyset_data.extend_from_slice(&data[data.len() - 4..]);
                         // prefix length for longest prefix match operation
-                        keyset_data.push(x.len as u8);
-                    }
-                    TableType::McastIpv4SrcFilter => {
-                        // "src_addr" => bit<32> lpm
-                        serialize_value_type_be(&x.prefix, &mut data);
-                        keyset_data.extend_from_slice(&data[data.len() - 4..]);
                         keyset_data.push(x.len as u8);
                     }
                     _ => {
@@ -1032,6 +1046,8 @@ fn serialize_value_type_be(x: &ValueTypes, data: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]
@@ -1200,8 +1216,7 @@ mod tests {
 
     #[test]
     fn forward_to_sled_serializes_for_sidecar_lite() {
-        let target: std::net::Ipv6Addr =
-            "fd00:1122:3344:101::1".parse().unwrap();
+        let target: Ipv6Addr = "fd00:1122:3344:101::1".parse().unwrap();
         let data = action(
             "forward_ipv4_to",
             vec![
@@ -1244,7 +1259,7 @@ mod tests {
             vec![0x01, 0x01, 0x00, 0xe0]
         );
 
-        let addr: std::net::Ipv6Addr = "ff0e::1:1010".parse().unwrap();
+        let addr: Ipv6Addr = "ff0e::1:1010".parse().unwrap();
         let v6 = vec![MatchEntryField {
             name: "dst_addr".to_string(),
             value: MatchEntryValue::Value(ValueTypes::Ptr(
@@ -1254,5 +1269,46 @@ mod tests {
         let mut expected = addr.octets().to_vec();
         expected.reverse();
         assert_eq!(keyset_data(v6, TableType::NatIngressIpv6Mcast), expected);
+    }
+
+    #[test]
+    fn mcast_source_keys_serialize_for_sidecar_lite() {
+        let field = |name: &str, value| MatchEntryField {
+            name: name.to_string(),
+            value: MatchEntryValue::Value(value),
+        };
+        let v4_dst = || field("dst_addr", ValueTypes::U64(0xef01_0101));
+        let v4_src = field("src_addr", ValueTypes::U64(0xc000_0201));
+        assert_eq!(
+            keyset_data(vec![v4_src, v4_dst()], TableType::McastIpv4SrcFilter),
+            [192, 0, 2, 1, 32, 1, 1, 1, 239]
+        );
+        assert_eq!(
+            keyset_data(vec![v4_dst()], TableType::McastIpv4AnySource),
+            [0, 0, 0, 0, 0, 1, 1, 1, 239]
+        );
+
+        let dst: Ipv6Addr = "ff0e::1:1010".parse().unwrap();
+        let src: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let v6_dst =
+            || field("dst_addr", ValueTypes::Ptr(dst.octets().to_vec()));
+        let v6_src = field("src_addr", ValueTypes::Ptr(src.octets().to_vec()));
+        let reversed_dest = || dst.octets().into_iter().rev();
+        let exact: Vec<_> = src
+            .octets()
+            .into_iter()
+            .chain([128])
+            .chain(reversed_dest())
+            .collect();
+        let wildcard: Vec<_> =
+            [0; 17].into_iter().chain(reversed_dest()).collect();
+        assert_eq!(
+            keyset_data(vec![v6_src, v6_dst()], TableType::McastIpv6SrcFilter),
+            exact
+        );
+        assert_eq!(
+            keyset_data(vec![v6_dst()], TableType::McastIpv6AnySource),
+            wildcard
+        );
     }
 }
