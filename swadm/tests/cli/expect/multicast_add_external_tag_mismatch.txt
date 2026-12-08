@@ -1,0 +1,1 @@
+Error: external multicast group 224.0.1.50 has tag swadm_multicast_test, not other_tag

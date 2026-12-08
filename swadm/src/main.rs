@@ -22,6 +22,7 @@ mod arp;
 mod attached;
 mod compliance;
 mod counters;
+mod display;
 mod link;
 mod multicast;
 mod nat;
