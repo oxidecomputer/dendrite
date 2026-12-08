@@ -7,12 +7,30 @@
 //! Inspection, creation, and deletion of the multicast groups programmed on
 //! the switch.
 //!
-//! Each `add` creates both an external group and its underlay group. By
-//! default, both groups get a fresh `cli-{uuid}` pair tag. `del` resets a
-//! generated pair tag, deleting all groups with that given tag, even when you
-//! pass it with `--tag`. With a shared tag like `oxide-demo`, for example,
-//! `del` checks both tags and deletes the external group before its associated
-//! underlay.
+//! Each `add` creates an external group and the associated underlay group it
+//! maps to. For an existing pair, it updates the external group in place,
+//! leaving the underlay as is.
+//!
+//! `add` and `del` read before write. `add` lists the groups before
+//! writing commences. An existing external group must have the requested tag
+//! and map to the requested underlay. If a different external group already
+//! uses the underlay, `add` will return an error.
+//!
+//! Before reusing an underlay group, `add` fetches it and checks its tag and
+//! members against the request. dpd reads members back from the ASIC when
+//! available and returns a 503 while a repair of the group is pending. `add`
+//! only sets underlay membership at creation time, since an update by IP and
+//! tag could affect another external group that took the underlay after the
+//! groups were listed.
+//!
+//! Before deleting a pair, `del` looks up the NAT target and checks the
+//! tags of the groups it finds, then deletes the external group and its
+//! underlay. Once the external group is gone, pass the underlay with `-i`.
+//! Both commands are idempotent, and cleanup after a partial write is a
+//! separate `del -i` command. If `add` fails to create the external group,
+//! the error includes the cleanup command.
+//!
+//! Using a tag like `oxide-demo`:
 //!
 //! ```text
 //! $ swadm multicast add 232.123.45.99 -i ff04::1 \
@@ -63,12 +81,13 @@
 //! ```
 //!
 //! If deleting the external group succeeds but deleting its underlay fails,
-//! retry the underlay deletion:
+//! re-run with the underlay:
 //!
 //! ```text
-//! $ swadm multicast del ff04::1 --underlay-only -t oxide-demo
+//! $ swadm multicast del 232.123.45.99 -i ff04::1 -t oxide-demo
 //! ```
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{Write, stdout};
 use std::net::IpAddr;
@@ -88,6 +107,7 @@ use dpd_types::mcast::{
 };
 
 use crate::LinkPath;
+use crate::display::Joined;
 
 /// Replication kind for a multicast group, matching the `Kind` column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -136,22 +156,29 @@ pub enum Multicast {
         group_ip: GroupAddr,
     },
     /// Create an external multicast group and the associated underlay group
-    /// that it maps to (1:1).
+    /// that it maps to (1:1), or update the external group.
     Add(AddArgs),
     /// Delete an external multicast group as well as the underlay group that
     /// it maps to, or just the unreferenced underlay group with
     /// --underlay-only.
+    ///
+    /// Groups that are already gone count as deleted. If the external group is
+    /// already gone, pass its underlay with -i to delete the underlay.
     Del {
         /// External group address (IPv4, or IPv6 outside `ff04::/64`), or
         /// an underlay address with --underlay-only.
         group_ip: GroupAddr,
-        /// The tag the groups were created with; defaults to the group's tag
-        /// when `add` generated it (`cli-{uuid}`).
+        /// The tag the groups were created with; defaults to the client tag
+        /// (`cli`).
         #[clap(short = 't', long)]
         tag: Option<MulticastTag>,
         /// Delete only an unreferenced underlay group.
-        #[clap(long)]
+        #[clap(long, conflicts_with = "underlay")]
         underlay_only: bool,
+        /// Underlay group of the pair. It must match the external group's NAT
+        /// target and is required once the external group is gone.
+        #[clap(short = 'i', long)]
+        underlay: Option<UnderlayMulticastIpv6>,
     },
 }
 
@@ -159,14 +186,17 @@ pub enum Multicast {
 pub struct AddArgs {
     /// External group address (IPv4, or IPv6 outside `ff04::/64`).
     group_ip: ExternalMulticastIp,
-    /// Underlay group address, within the underlay subnet `ff04::/64`.
+    /// Underlay group address, within `ff04::/64`; the NAT target's internal
+    /// address.
+    // Matches `nat add -i` (internal address).
     #[clap(short = 'i', long)]
     underlay: UnderlayMulticastIpv6,
     /// Member described as `port/link:direction`, where direction is underlay
     /// or external.
     ///
-    /// Repeat for each member. Omit it to create the underlay group with zero
-    /// membership (dpd will not replicate anything for the pair).
+    /// Use one `--member` option for each member. Omit this option to create
+    /// an underlay with zero members (and zero replication destinations).
+    /// When re-running `add` for an existing pair, pass the same members again.
     #[clap(long = "member")]
     members: Vec<MemberArg>,
     /// Inner MAC address for the NAT target.
@@ -185,9 +215,8 @@ pub struct AddArgs {
     /// accepts any source for ASM.
     #[clap(short = 's', long = "source")]
     sources: Vec<ExactSource>,
-    /// Tag to create both groups with; defaults to a new `cli-{uuid}` tag
-    /// unique to this pair. Tags starting with `cli-` and tags in Omicron's
-    /// `{uuid}:{multicast_ip}` format are rejected.
+    /// Tag for both groups, which must match the tag of any group that
+    /// already exists; defaults to the client tag (`cli`).
     #[clap(short = 't', long)]
     tag: Option<MulticastTag>,
 }
@@ -245,92 +274,205 @@ impl fmt::Display for GroupAddr {
     }
 }
 
-/// Prefix of the pair tag that `add` generates by default.
-const PAIR_TAG_PREFIX: &str = "cli-";
-
-fn new_pair_tag() -> MulticastTag {
-    format!("{PAIR_TAG_PREFIX}{}", uuid::Uuid::new_v4())
-        .parse()
-        .expect("cli-{uuid} is a valid multicast tag")
-}
-
-fn is_pair_tag(tag: &str) -> bool {
-    tag.strip_prefix(PAIR_TAG_PREFIX).is_some_and(|id| {
-        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
-    })
-}
-
-/// If a `tag` has Omicron's `{uuid}:{multicast_ip}` format.
-///
-/// `add` reserves this format for Omicron because Nexus's multicast
-/// reconciler uses it to find and remove orphaned multicast groups.
-fn is_omicron_tag(tag: &str) -> bool {
-    let Some((id, ip)) = tag.split_once(':') else {
-        return false;
-    };
-    let (Ok(id), Ok(ip)) = (uuid::Uuid::parse_str(id), ip.parse::<IpAddr>())
-    else {
-        return false;
-    };
-    ip.is_multicast() && tag == format!("{id}:{ip}")
-}
-
-/// The tag to delete `group` with: `tag` if given or else the group's tag
-/// when `add` generated it.
-fn tag_for_delete(
-    group: &types::MulticastGroupResponse,
+fn tag_or_client_default(
+    client: &Client,
     tag: Option<MulticastTag>,
 ) -> anyhow::Result<MulticastTag> {
-    if let Some(tag) = tag {
-        return Ok(tag);
+    match tag {
+        Some(tag) => Ok(tag),
+        None => {
+            let tag = &client.inner().tag;
+            tag.parse().with_context(|| format!("invalid client tag {tag}"))
+        }
     }
-    let group_tag = group_tag(group);
-    anyhow::ensure!(
-        is_pair_tag(group_tag),
-        "multicast group {} has tag {group_tag}, which swadm did not \
-         generate; pass it with --tag",
-        group_ip(group),
-    );
-    Ok(group_tag.parse()?)
-}
-
-/// Delete all groups with this `cli-{uuid}` pair tag, external groups first.
-async fn reset_pair(
-    client: &Client,
-    tag: &MulticastTag,
-    group_ip: ExternalMulticastIp,
-) -> anyhow::Result<()> {
-    client.multicast_reset_by_tag(tag).await.map(|_| ()).with_context(|| {
-        pair_cleanup_hint(
-            client,
-            tag,
-            group_ip,
-            format_args!("failed to remove the groups with tag {tag}."),
-        )
-    })
-}
-
-const UNCONFIRMED_CREATE_MESSAGE: &str =
-    "dpd may still complete the create request after cleanup.";
-
-fn pair_cleanup_hint(
-    client: &Client,
-    tag: &MulticastTag,
-    group_ip: ExternalMulticastIp,
-    message: impl fmt::Display,
-) -> String {
-    let swadm = Swadm(client);
-    format!(
-        "{message} Check `{swadm} multicast list --tag={tag}`. If {group_ip} \
-         is listed, retry with `{swadm} multicast del {group_ip} \
-         --tag={tag}`. If only an underlay group remains, pass its address \
-         to `{swadm} multicast del` with `--underlay-only --tag={tag}`"
-    )
 }
 
 /// The `swadm` invocation, with `--host` and `--port`, that reaches the same
 /// dpd as `client` in printed recovery commands.
+#[derive(Clone, Copy)]
 struct Swadm<'a>(&'a Client);
+
+/// Formats errors for a multicast pair, with a recovery command where one
+/// applies.
+struct PairHints<'a> {
+    swadm: Swadm<'a>,
+    group_ip: ExternalMulticastIp,
+    underlay: UnderlayMulticastIpv6,
+    tag: &'a MulticastTag,
+}
+
+impl PairHints<'_> {
+    fn add_external_failed(&self, plan: AddPlan) -> String {
+        let Self { swadm, group_ip, underlay, tag } = self;
+        let failure = match plan {
+            AddPlan::CreatePair => format!(
+                "failed to create external multicast group {group_ip} after \
+                 creating underlay group {underlay}"
+            ),
+            AddPlan::CreateExternal => format!(
+                "failed to create external multicast group {group_ip}. \
+                 Underlay group {underlay} already existed"
+            ),
+            AddPlan::UpdateExternal => {
+                return format!(
+                    "failed to update external multicast group {group_ip}"
+                );
+            }
+        };
+        format!(
+            "{failure}. If dpd retained the external group or the underlay \
+             is unreferenced, run `{swadm} multicast del {group_ip} -i \
+             {underlay} --tag={tag}` to clean up"
+        )
+    }
+
+    fn other_members(
+        &self,
+        existing: &[types::MulticastGroupMember],
+    ) -> String {
+        let Self { swadm, group_ip, underlay, tag } = self;
+        let found = if existing.is_empty() {
+            "no members".to_string()
+        } else {
+            format!("members {}", MembersSummary(existing))
+        };
+        format!(
+            "underlay group {underlay} already exists with {found}; to \
+             change its members, run `{swadm} multicast del {group_ip} -i \
+             {underlay} --tag={tag}` and add the pair again"
+        )
+    }
+
+    fn missing_underlay(&self) -> String {
+        let Self { swadm, group_ip, underlay, tag } = self;
+        format!(
+            "external group {group_ip} targets underlay group {underlay}, \
+             which is missing; to remove the external group, run `{swadm} \
+             multicast del {group_ip} -i {underlay} --tag={tag}`"
+        )
+    }
+
+    fn del_failed(&self, part: PairPart) -> String {
+        let Self { swadm, group_ip, underlay, tag } = self;
+        let what = match part {
+            PairPart::External => {
+                format!("external multicast group {group_ip}")
+            }
+            PairPart::Underlay => {
+                format!("underlay multicast group {underlay}")
+            }
+        };
+        format!(
+            "failed to delete {what}. Re-run with `{swadm} multicast del \
+             {group_ip} -i {underlay} --tag={tag}`"
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PairPart {
+    External,
+    Underlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddPlan {
+    CreatePair,
+    CreateExternal,
+    UpdateExternal,
+}
+
+async fn plan_add(
+    client: &Client,
+    hints: &PairHints<'_>,
+    members: &[types::MulticastGroupMember],
+) -> anyhow::Result<AddPlan> {
+    let &PairHints { group_ip, underlay, tag, .. } = hints;
+    let mut plan = AddPlan::CreatePair;
+    // Before any write, scan for this external group and any other external
+    // group that targets the underlay. dpd would also reject the taken
+    // underlay, but only at the external write, to which the error's recovery
+    // hint would show the other pair's underlay.
+    let mut groups = client.multicast_groups_list_stream(None);
+    while let Some(group) =
+        groups.try_next().await.context("failed to list multicast groups")?
+    {
+        match group {
+            types::MulticastGroupResponse::Underlay {
+                group_ip: ip, ..
+            } => {
+                if ip == underlay && plan == AddPlan::CreatePair {
+                    plan = AddPlan::CreateExternal;
+                }
+            }
+            types::MulticastGroupResponse::External {
+                group_ip: ip,
+                tag: group_tag,
+                internal_forwarding,
+                ..
+            } => {
+                let tgt = internal_forwarding.nat_target.internal_ip;
+                if ip == group_ip {
+                    anyhow::ensure!(
+                        group_tag == tag.as_ref(),
+                        "external multicast group {group_ip} has tag \
+                         {group_tag}, not {tag}"
+                    );
+                    anyhow::ensure!(
+                        tgt == underlay,
+                        "external group {group_ip} targets underlay group \
+                         {tgt}; delete it before pointing it at {underlay}"
+                    );
+                    plan = AddPlan::UpdateExternal;
+                } else if tgt == underlay {
+                    anyhow::bail!(
+                        "underlay group {underlay} is the NAT target of \
+                         external group {ip}"
+                    );
+                }
+            }
+        }
+    }
+
+    if plan == AddPlan::CreatePair {
+        return Ok(plan);
+    }
+
+    let observed = match client.multicast_group_get(&underlay.into()).await {
+        Ok(group) => group.into_inner(),
+        Err(e) if is_not_found(&e) && plan == AddPlan::CreateExternal => {
+            return Ok(AddPlan::CreatePair);
+        }
+        Err(e) if is_not_found(&e) => {
+            return Err(e).context(hints.missing_underlay());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("failed to get multicast group {underlay}")
+            });
+        }
+    };
+    let types::MulticastGroupResponse::Underlay {
+        tag: group_tag,
+        members: existing,
+        ..
+    } = observed
+    else {
+        anyhow::bail!("multicast group {underlay} is not an underlay group");
+    };
+    anyhow::ensure!(
+        group_tag == tag.as_ref(),
+        "underlay multicast group {underlay} has tag {group_tag}, not {tag}"
+    );
+    anyhow::ensure!(
+        existing.iter().collect::<HashSet<_>>()
+            == members.iter().collect::<HashSet<_>>(),
+        "{}",
+        hints.other_members(&existing)
+    );
+
+    Ok(plan)
+}
 
 impl fmt::Display for Swadm<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -392,24 +534,10 @@ impl FromStr for MemberArg {
     }
 }
 
-fn parse_vlan(s: &str) -> Result<u16, String> {
-    s.parse()
-        .ok()
-        .filter(|&id| common::network::validate_vlan(id).is_ok())
-        .ok_or_else(|| format!("'{s}' is invalid; VLAN IDs are 1-4094"))
-}
-
-fn write_joined<T: fmt::Display>(
-    f: &mut fmt::Formatter<'_>,
-    sep: &str,
-    items: impl IntoIterator<Item = T>,
-) -> fmt::Result {
-    items.into_iter().enumerate().try_for_each(|(i, item)| {
-        if i > 0 {
-            f.write_str(sep)?;
-        }
-        write!(f, "{item}")
-    })
+fn parse_vlan(s: &str) -> anyhow::Result<u16> {
+    let id = s.parse().with_context(|| format!("'{s}' is not a VLAN ID"))?;
+    common::network::validate_vlan(id)?;
+    Ok(id)
 }
 
 struct MemberLabel<'a>(&'a types::MulticastGroupMember);
@@ -432,7 +560,7 @@ impl fmt::Display for MembersSummary<'_> {
         if self.0.is_empty() {
             return f.write_str("-");
         }
-        write_joined(f, " ", self.0.iter().map(MemberLabel))
+        Joined(self.0.iter().map(MemberLabel), " ").fmt(f)
     }
 }
 
@@ -441,14 +569,14 @@ struct SourcesSummary<'a>(Option<&'a [types::IpSrc]>);
 impl fmt::Display for SourcesSummary<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            Some(sources) if !sources.is_empty() => write_joined(
-                f,
-                ",",
+            Some(sources) if !sources.is_empty() => Joined(
                 sources.iter().map(|source| match source {
                     types::IpSrc::Exact(ip) => ip.to_string(),
                     types::IpSrc::Any => "any".to_string(),
                 }),
-            ),
+                ",",
+            )
+            .fmt(f),
             _ => f.write_str("any"),
         }
     }
@@ -559,33 +687,6 @@ async fn multicast_list(
     Ok(())
 }
 
-/// Create both an underlay group and its associated external group with a
-/// shared tag.
-///
-/// # Cleanup
-///
-/// By default, `add` assigns a fresh `cli-{uuid}` pair tag and resets that
-/// tag if either create fails. A reset deletes all groups with the given tag.
-/// dpd deletes external groups first, which means that a reset failing partway
-/// could leave both groups or only the underlay intact. The cases below apply
-/// to explicit tags.
-///
-/// If dpd reports a rollback failure on underlay creation, it kept the group
-/// for repair, and `add` attempts to delete it. If there was no dpd response,
-/// the underlay may have existed before this command, so `add` does not
-/// delete it.
-///
-/// If external group creation fails, `add` attempts to delete the underlay
-/// group. When dpd reports a rollback failure, it retained the external
-/// group for repair and `add` attempts to delete that group first. Cleanup
-/// stops if this deletion fails outright.
-///
-/// When the creation outcome is unknown, `add` doesn't affect the external
-/// group at all. Another client may have created it with the same tag and NAT
-/// target. dpd rejects the underlay DELETE while any external group
-/// references it.
-///
-/// When cleanup fails, the command reports the creation and cleanup errors.
 async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
     let AddArgs {
         group_ip,
@@ -597,84 +698,34 @@ async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
         sources,
         tag,
     } = args;
-    if let Some(tag) = &tag {
-        anyhow::ensure!(
-            !tag.as_ref().starts_with(PAIR_TAG_PREFIX),
-            "tags starting with {PAIR_TAG_PREFIX} are reserved for the tags \
-             swadm generates; omit --tag to get one"
-        );
-        anyhow::ensure!(
-            !is_omicron_tag(tag.as_ref()),
-            "tag {tag} uses the format reserved for Omicron multicast groups"
-        );
-    }
-    let generated = tag.is_none();
-    let tag = tag.unwrap_or_else(new_pair_tag);
+    let tag = tag_or_client_default(client, tag)?;
     let source_entries =
         sources.into_iter().map(SourceEntry::Exact).collect::<Vec<_>>();
     let sources = SourceFilter::from_entries(group_ip, Some(&source_entries))?;
-    let underlay_entry = types::MulticastGroupCreateUnderlayEntry {
-        group_ip: underlay,
-        tag: Some(String::from(tag.clone())),
-        members: members
-            .into_iter()
-            .map(|m| types::MulticastGroupMember {
-                port_id: m.link.port_id,
-                link_id: m.link.link_id,
-                direction: m.direction,
-            })
-            .collect(),
-    };
+    let membership = members
+        .into_iter()
+        .map(|m| types::MulticastGroupMember {
+            port_id: m.link.port_id,
+            link_id: m.link.link_id,
+            direction: m.direction,
+        })
+        .collect::<Vec<_>>();
 
-    let underlay_context =
-        || format!("failed to create underlay multicast group {underlay}");
-
-    if let Err(err) =
-        client.multicast_group_create_underlay(&underlay_entry).await
-    {
-        let failure = CreationFailure::from(&err);
-        let err = anyhow::Error::new(err);
-        if generated {
-            let cleanup = reset_pair(client, &tag, group_ip).await;
-            let err = err.context(underlay_context());
-            let err = if failure == CreationFailure::Unknown && cleanup.is_ok()
-            {
-                err.context(pair_cleanup_hint(
-                    client,
-                    &tag,
-                    group_ip,
-                    UNCONFIRMED_CREATE_MESSAGE,
-                ))
-            } else {
-                err
-            };
-            return Err(with_cleanup_failure(err, cleanup));
-        }
-        return Err(match failure {
-            CreationFailure::Retained => {
-                let err = err.context(underlay_context());
-                let cleanup = remove_underlay(client, underlay, &tag).await;
-                with_cleanup_failure(err, cleanup)
-            }
-            CreationFailure::Unknown => {
-                let swadm = Swadm(client);
-                err.context(format!(
-                    "{}. dpd may have created underlay group {underlay}, or it \
-                 existed before this add. If it did not exist before and \
-                 `{swadm} multicast list` shows it with tag {tag} and no \
-                 external group with nat={underlay}, remove it with \
-                 `{swadm} multicast del {underlay} --underlay-only \
-                 --tag={tag}`",
-                    underlay_context()
-                ))
-            }
-            CreationFailure::NotRetained => err.context(underlay_context()),
-        });
+    let hints =
+        PairHints { swadm: Swadm(client), group_ip, underlay, tag: &tag };
+    let plan = plan_add(client, &hints, &membership).await?;
+    if plan == AddPlan::CreatePair {
+        let entry = types::MulticastGroupCreateUnderlayEntry {
+            group_ip: underlay,
+            tag: Some(String::from(tag.clone())),
+            members: membership,
+        };
+        client.multicast_group_create_underlay(&entry).await.with_context(
+            || format!("failed to create underlay multicast group {underlay}"),
+        )?;
     }
 
-    let external_entry = types::MulticastGroupCreateExternalEntry {
-        group_ip,
-        tag: Some(String::from(tag.clone())),
+    let external = types::MulticastGroupUpdateExternalEntry {
         internal_forwarding: types::ExternalInternalForwarding {
             nat_target: types::ExternalNatTarget {
                 internal_ip: underlay,
@@ -683,56 +734,44 @@ async fn multicast_add(client: &Client, args: AddArgs) -> anyhow::Result<()> {
             },
         },
         external_forwarding: types::ExternalForwarding { vlan_id: vlan },
-        sources: sources.exact_sources().map(|sources| {
-            sources
+        sources: Some(match sources.exact_sources() {
+            Some(sources) => sources
                 .iter()
                 .map(|source| types::IpSrc::Exact(source.ip()))
-                .collect()
+                .collect(),
+            None => vec![types::IpSrc::Any],
         }),
     };
-
-    let created = client.multicast_group_create_external(&external_entry).await;
-
-    if let Err(err) = created {
-        let failure = CreationFailure::from(&err);
-        let err = anyhow::Error::new(err);
-        let rollback = if generated {
-            reset_pair(client, &tag, group_ip).await
-        } else {
-            multicast_add_rollback(client, failure, group_ip, underlay, &tag)
-                .await
-        };
-        let err = err.context(format!(
-            "failed to create external multicast group {group_ip}"
-        ));
-        let err = if generated
-            && failure == CreationFailure::Unknown
-            && rollback.is_ok()
-        {
-            err.context(pair_cleanup_hint(
-                client,
-                &tag,
-                group_ip,
-                UNCONFIRMED_CREATE_MESSAGE,
-            ))
-        } else {
-            err
-        };
-        return Err(with_cleanup_failure(err, rollback));
-    }
-    Ok(())
+    upsert_external(client, group_ip, &tag, external, plan)
+        .await
+        .with_context(|| hints.add_external_failed(plan))
 }
 
-fn with_cleanup_failure(
-    err: anyhow::Error,
-    cleanup: anyhow::Result<()>,
-) -> anyhow::Error {
-    match cleanup {
-        Ok(()) => err,
-        Err(cleanup) => {
-            anyhow::anyhow!("{err:#}\nCleanup also failed ({cleanup:#})")
+async fn upsert_external(
+    client: &Client,
+    group_ip: ExternalMulticastIp,
+    tag: &MulticastTag,
+    external: types::MulticastGroupUpdateExternalEntry,
+    plan: AddPlan,
+) -> Result<(), dpd_client::Error<types::Error>> {
+    match plan {
+        AddPlan::CreatePair | AddPlan::CreateExternal => {
+            let entry = types::MulticastGroupCreateExternalEntry {
+                group_ip,
+                tag: Some(String::from(tag.clone())),
+                internal_forwarding: external.internal_forwarding,
+                external_forwarding: external.external_forwarding,
+                sources: external.sources,
+            };
+            client.multicast_group_create_external(&entry).await
+        }
+        AddPlan::UpdateExternal => {
+            client
+                .multicast_group_update_external(&group_ip, tag, &external)
+                .await
         }
     }
+    .map(|_| ())
 }
 
 /// Delete a group.
@@ -745,7 +784,7 @@ async fn delete_if_present(
 ) -> Result<(), dpd_client::Error<types::Error>> {
     match client.multicast_group_delete(&group_ip, tag).await {
         Err(e) if is_not_found(&e) => Ok(()),
-        deleted => deleted.map(|_| ()),
+        res => res.map(|_| ()),
     }
 }
 
@@ -761,96 +800,6 @@ fn is_not_found(err: &dpd_client::Error<types::Error>) -> bool {
     err.status() == Some(reqwest::StatusCode::NOT_FOUND)
 }
 
-/// Whether a failed creation left the group on the switch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreationFailure {
-    /// dpd rejected the request without keeping the group.
-    NotRetained,
-    /// After rollback failed, dpd retained the group and marked it for pending
-    /// repair.
-    Retained,
-    /// No dpd error response arrived, so the group may or may not exist.
-    Unknown,
-}
-
-impl From<&dpd_client::Error<types::Error>> for CreationFailure {
-    fn from(err: &dpd_client::Error<types::Error>) -> Self {
-        match err {
-            _ if has_error_code(
-                err,
-                dpd_client::ROLLBACK_FAILURE_ERROR_CODE,
-            ) =>
-            {
-                Self::Retained
-            }
-            dpd_client::Error::ErrorResponse(_)
-            | dpd_client::Error::InvalidRequest(_) => Self::NotRetained,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-async fn multicast_add_rollback(
-    client: &Client,
-    failure: CreationFailure,
-    group_ip: ExternalMulticastIp,
-    underlay: UnderlayMulticastIpv6,
-    tag: &MulticastTag,
-) -> anyhow::Result<()> {
-    let swadm = Swadm(client);
-    if failure == CreationFailure::Retained {
-        delete_if_present(client, group_ip.into(), tag).await.with_context(
-            || {
-                format!(
-                    "could not confirm removal of external group {group_ip} \
-                     (NAT target {underlay}). Check `{swadm} multicast list` \
-                     before retrying cleanup"
-                )
-            },
-        )?;
-    }
-
-    match delete_if_present(client, underlay.into(), tag).await {
-        Err(e)
-            if has_error_code(
-                &e,
-                dpd_client::MCAST_GROUP_REFERENCED_ERROR_CODE,
-            ) =>
-        {
-            Err(e).with_context(|| {
-                format!(
-                    "cannot remove underlay group {underlay} while an \
-                     external group references it. Check \
-                     `{swadm} multicast list` for groups with nat={underlay} \
-                     before retrying cleanup"
-                )
-            })
-        }
-        removed => removed.with_context(|| {
-            format!(
-                "could not confirm removal of underlay group {underlay}. \
-                 If it still exists, retry with `{swadm} multicast del \
-                 {underlay} --underlay-only --tag={tag}`"
-            )
-        }),
-    }
-}
-
-async fn remove_underlay(
-    client: &Client,
-    underlay: UnderlayMulticastIpv6,
-    tag: &MulticastTag,
-) -> anyhow::Result<()> {
-    let swadm = Swadm(client);
-    delete_if_present(client, underlay.into(), tag).await.with_context(|| {
-        format!(
-            "could not confirm removal of underlay group {underlay}. If it \
-             still exists, retry with `{swadm} multicast del {underlay} \
-             --underlay-only --tag={tag}`"
-        )
-    })
-}
-
 fn underlay_for_delete(
     group_ip: ExternalMulticastIp,
     group: types::MulticastGroupResponse,
@@ -864,8 +813,8 @@ fn underlay_for_delete(
         } => {
             anyhow::ensure!(
                 group_tag == tag.as_ref(),
-                "tag mismatch for multicast group {group_ip}: given {tag}, \
-                 group has {group_tag}"
+                "external multicast group {group_ip} has tag {group_tag}, not \
+                 {tag}"
             );
 
             Ok(internal_forwarding.nat_target.internal_ip)
@@ -892,8 +841,7 @@ fn validate_underlay_for_delete(
 
     anyhow::ensure!(
         underlay_tag == tag.as_ref(),
-        "tag mismatch for underlay multicast group {underlay}: given {tag}, \
-         group has {underlay_tag}"
+        "underlay multicast group {underlay} has tag {underlay_tag}, not {tag}"
     );
     Ok(())
 }
@@ -901,25 +849,17 @@ fn validate_underlay_for_delete(
 async fn multicast_del(
     client: &Client,
     addr: GroupAddr,
-    tag: Option<MulticastTag>,
+    tag: MulticastTag,
     underlay_only: bool,
+    known_underlay: Option<UnderlayMulticastIpv6>,
 ) -> anyhow::Result<()> {
     let group_ip = match (addr, underlay_only) {
         (GroupAddr::Underlay(underlay), true) => {
-            let tag = match tag {
-                Some(tag) => tag,
-                None => tag_for_delete(
-                    &lookup_group_for_delete(client, underlay.into()).await?,
-                    None,
-                )?,
-            };
-            client
-                .multicast_group_delete(&underlay.into(), &tag)
+            return delete_if_present(client, underlay.into(), &tag)
                 .await
                 .with_context(|| {
                     format!("failed to delete multicast group {underlay}")
-                })?;
-            return Ok(());
+                });
         }
         (GroupAddr::External(group_ip), true) => anyhow::bail!(
             "cannot use --underlay-only with external multicast group \
@@ -932,51 +872,72 @@ async fn multicast_del(
         (GroupAddr::External(group_ip), false) => group_ip,
     };
 
-    let external_group =
-        lookup_group_for_delete(client, group_ip.into()).await?;
-    let tag = tag_for_delete(&external_group, tag)?;
-    let underlay = underlay_for_delete(group_ip, external_group, &tag)?;
+    let (underlay, external_found) =
+        match (find_group(client, group_ip.into()).await?, known_underlay) {
+            (Some(external_group), known) => {
+                let target =
+                    underlay_for_delete(group_ip, external_group, &tag)?;
+                if let Some(underlay) = known {
+                    anyhow::ensure!(
+                        underlay == target,
+                        "external group {group_ip} targets underlay group \
+                         {target}, not {underlay}"
+                    );
+                }
+                (target, true)
+            }
+            (None, Some(underlay)) => (underlay, false),
+            (None, None) => return Ok(()),
+        };
+    if let Some(group) = find_group(client, underlay.into()).await? {
+        validate_underlay_for_delete(underlay, group, &tag)?;
+    }
 
-    let pair_tag = is_pair_tag(tag.as_ref());
-    match lookup_group_for_delete(client, underlay.into()).await {
-        Ok(group) => validate_underlay_for_delete(underlay, group, &tag)?,
-        // If the current NAT target is missing, reset can still remove the
-        // groups with the pair tag.
+    let hints =
+        PairHints { swadm: Swadm(client), group_ip, underlay, tag: &tag };
+    if external_found {
+        delete_if_present(client, group_ip.into(), &tag)
+            .await
+            .with_context(|| hints.del_failed(PairPart::External))?;
+    }
+    match delete_if_present(client, underlay.into(), &tag).await {
         Err(e)
-            if pair_tag
-                && e.downcast_ref::<dpd_client::Error<types::Error>>()
-                    .is_some_and(is_not_found) => {}
-        Err(e) => return Err(e),
+            if has_error_code(
+                &e,
+                dpd_client::MCAST_GROUP_REFERENCED_ERROR_CODE,
+            ) =>
+        {
+            Err(e).with_context(|| {
+                format!(
+                    "external multicast group {group_ip} is gone, but \
+                     underlay multicast group {underlay} is the NAT target \
+                     of another external group"
+                )
+            })
+        }
+        deleted => {
+            deleted.with_context(|| hints.del_failed(PairPart::Underlay))
+        }
     }
-    if pair_tag {
-        return reset_pair(client, &tag, group_ip).await;
-    }
-
-    let swadm = Swadm(client);
-    client.multicast_group_delete(&group_ip.into(), &tag).await.with_context(
-        || {
-            format!(
-                "failed to delete multicast group {group_ip} (NAT target \
-                 {underlay}). If `{swadm} multicast list` no \
-                 longer shows {group_ip}, finish with `{swadm} multicast del \
-                 {underlay} --underlay-only --tag={tag}`"
-            )
-        },
-    )?;
-
-    client.multicast_group_delete(&underlay.into(), &tag).await.with_context(
-        || {
-            format!(
-                "failed to delete underlay group {underlay}; retry with \
-                 `{swadm} multicast del {underlay} --underlay-only \
-                 --tag={tag}`"
-            )
-        },
-    )?;
-    Ok(())
 }
 
-async fn lookup_group_for_delete(
+async fn find_group(
+    client: &Client,
+    group_ip: IpAddr,
+) -> anyhow::Result<Option<types::MulticastGroupResponse>> {
+    match lookup_group(client, group_ip).await {
+        Ok(group) => Ok(Some(group)),
+        Err(e)
+            if e.downcast_ref::<dpd_client::Error<types::Error>>()
+                .is_some_and(is_not_found) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn lookup_group(
     client: &Client,
     group_ip: IpAddr,
 ) -> anyhow::Result<types::MulticastGroupResponse> {
@@ -1085,8 +1046,9 @@ pub async fn multicast_cmd(
         }
         Multicast::Get { group_ip } => multicast_get(client, group_ip).await,
         Multicast::Add(args) => multicast_add(client, args).await,
-        Multicast::Del { group_ip, tag, underlay_only } => {
-            multicast_del(client, group_ip, tag, underlay_only).await
+        Multicast::Del { group_ip, tag, underlay_only, underlay } => {
+            let tag = tag_or_client_default(client, tag)?;
+            multicast_del(client, group_ip, tag, underlay_only, underlay).await
         }
     }
 }
@@ -1264,101 +1226,97 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn recovery_cmds_keep_the_endpoint_and_pair_tag() -> anyhow::Result<()> {
-        let client = Client::new(
-            "http://[::1]:12224",
+    #[tokio::test]
+    async fn del_missing_external_targets_underlay() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::new_with_client(
+            &format!("http://{}", listener.local_addr()?),
+            reqwest::Client::builder().no_proxy().build()?,
             dpd_client::ClientState {
-                tag: "test_tag".to_string(),
+                tag: "cli".to_string(),
                 log: slog::Logger::root(slog::Discard, slog::o!()),
             },
-        )?;
-        let swadm = Swadm(&client).to_string();
-        assert_eq!(swadm, "swadm --host='[::1]' --port 12224");
-
-        let tag = new_pair_tag();
-        let group_ip = "232.123.45.99".parse()?;
-        let hint = pair_cleanup_hint(
+        );
+        let body = r#"{"message":"group not found","request_id":"test"}"#;
+        let not_found = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let serve = async {
+            for request in [
+                "GET /multicast/groups/232.123.45.99 HTTP/1.1",
+                "GET /multicast/groups/ff04::1 HTTP/1.1",
+                "DELETE /multicast/groups/ff04::1?tag=cli HTTP/1.1",
+            ] {
+                let (stream, _) = listener.accept().await?;
+                let mut stream = BufReader::new(stream);
+                let mut headers = (&mut stream).lines();
+                let request_line = headers.next_line().await?;
+                assert_eq!(request_line.as_deref(), Some(request));
+                while let Some(header) = headers.next_line().await? {
+                    if header.is_empty() {
+                        break;
+                    }
+                }
+                stream.get_mut().write_all(not_found.as_bytes()).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let delete = multicast_del(
             &client,
-            &tag,
-            group_ip,
-            UNCONFIRMED_CREATE_MESSAGE,
+            "232.123.45.99".parse()?,
+            "cli".parse()?,
+            false,
+            Some("ff04::1".parse()?),
         );
-        let delete = format!("{swadm} multicast del {group_ip} --tag={tag}");
-        assert!(hint.contains(&delete), "{hint}");
-        assert!(
-            hint.contains(&format!("--underlay-only --tag={tag}")),
-            "{hint}"
-        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(serve, delete)
+        })
+        .await??;
         Ok(())
     }
 
     #[test]
-    fn cleanup_failure_reports_creation_error_once() {
-        let create =
-            anyhow::anyhow!("create cause").context("failed to create group");
-        let cleanup =
-            anyhow::anyhow!("delete cause").context("failed to delete group");
-        let err = with_cleanup_failure(create, Err(cleanup));
-        let output = format!("{err:?}");
-        assert!(
-            output.starts_with(
-                "failed to create group: create cause\n\
-                 Cleanup also failed (failed to delete group: delete cause)"
-            ),
-            "{output}"
-        );
-        assert_eq!(output.matches("failed to create group").count(), 1);
-    }
-
-    #[test]
-    fn pair_tags_are_recognized() {
-        let tag = new_pair_tag();
-        assert!(is_pair_tag(tag.as_ref()), "{tag}");
-        assert_ne!(new_pair_tag(), tag);
-
-        for tag in [
-            "cli",
-            "cli-",
-            "cli-not-a-uuid",
-            "oxide-demo",
-            "3fa85f64-5717-4562-b3fc-2c963f66afa6:232.123.45.99",
-        ] {
-            assert!(!is_pair_tag(tag), "{tag}");
+    fn recovery_hints_output() -> anyhow::Result<()> {
+        let tag: MulticastTag = "cli".parse()?;
+        let default =
+            format!("http://localhost:{}", dpd_client::default_port());
+        let mut output = String::new();
+        for url in [default.as_str(), "http://[::1]:12224"] {
+            let client = Client::new(
+                url,
+                dpd_client::ClientState {
+                    tag: "test_tag".to_string(),
+                    log: slog::Logger::root(slog::Discard, slog::o!()),
+                },
+            )?;
+            let hints = PairHints {
+                swadm: Swadm(&client),
+                group_ip: "232.123.45.99".parse()?,
+                underlay: "ff04::1".parse()?,
+                tag: &tag,
+            };
+            for hint in [
+                hints.add_external_failed(AddPlan::CreatePair),
+                hints.add_external_failed(AddPlan::CreateExternal),
+                hints.add_external_failed(AddPlan::UpdateExternal),
+                hints.other_members(&[]),
+                hints.missing_underlay(),
+                hints.del_failed(PairPart::External),
+                hints.del_failed(PairPart::Underlay),
+            ] {
+                output.push_str(&hint);
+                output.push('\n');
+            }
         }
-    }
-
-    #[test]
-    fn omicron_tags_are_recognized() {
-        let id = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
-        for ip in ["232.123.45.99", "ff0e::123", "ff02::1"] {
-            let tag = format!("{id}:{ip}");
-            assert!(is_omicron_tag(&tag), "{tag}");
-        }
-        for tag in [
-            "oxide-demo".to_string(),
-            format!("{id}:192.0.2.1"),
-            format!("{id}:ff0e:0:0:0:0:0:0:123"),
-            format!("{}:232.123.45.99", id.to_ascii_uppercase()),
-        ] {
-            assert!(!is_omicron_tag(&tag), "{tag}");
-        }
-    }
-
-    #[test]
-    fn delete_tag_requires_a_pair_tag() -> anyhow::Result<()> {
-        let pair = new_pair_tag();
-        assert_eq!(
-            tag_for_delete(&external_group(pair.as_ref())?, None)?,
-            pair
-        );
-        tag_for_delete(&external_group("cli")?, None)
-            .expect_err("a shared tag must be passed with --tag");
-
-        let given: MulticastTag = "cli".parse()?;
-        assert_eq!(
-            tag_for_delete(&external_group("cli")?, Some(given.clone()))?,
-            given
+        expectorate::assert_contents(
+            "tests/cli/expect/multicast_recovery_hints.txt",
+            &output,
         );
         Ok(())
     }
@@ -1378,53 +1336,6 @@ mod tests {
         "int0/0:sideways"
             .parse::<MemberArg>()
             .expect_err("direction must be underlay or external");
-    }
-
-    fn error_response(
-        status: reqwest::StatusCode,
-        error_code: Option<&str>,
-    ) -> dpd_client::Error<types::Error> {
-        dpd_client::Error::ErrorResponse(dpd_client::ResponseValue::new(
-            types::Error {
-                error_code: error_code.map(str::to_string),
-                message: "test".to_string(),
-                request_id: "test".to_string(),
-            },
-            status,
-            reqwest::header::HeaderMap::new(),
-        ))
-    }
-
-    #[test]
-    fn external_create_failure_from_responses() {
-        let rollback = error_response(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            Some(dpd_client::ROLLBACK_FAILURE_ERROR_CODE),
-        );
-        assert_eq!(CreationFailure::from(&rollback), CreationFailure::Retained);
-
-        for err in [
-            error_response(reqwest::StatusCode::CONFLICT, None),
-            error_response(reqwest::StatusCode::BAD_REQUEST, None),
-            error_response(
-                reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                Some(dpd_client::MCAST_REPAIR_PENDING_ERROR_CODE),
-            ),
-            dpd_client::Error::InvalidRequest("unsent".to_string()),
-        ] {
-            assert_eq!(
-                CreationFailure::from(&err),
-                CreationFailure::NotRetained,
-                "{err:?} must not trigger external group removal"
-            );
-        }
-
-        assert_eq!(
-            CreationFailure::from(&dpd_client::Error::Custom(
-                "hook".to_string()
-            )),
-            CreationFailure::Unknown
-        );
     }
 
     mod proptests {

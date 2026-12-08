@@ -21,6 +21,7 @@ use dpd_client::types::{
 };
 
 use crate::LinkPath;
+use crate::display::Joined;
 use crate::{parse_port_id, parse_qsfp_port_id};
 
 // Newtype needed to convince `clap` to parse a list of fields.
@@ -587,7 +588,7 @@ async fn transceivers_cmd(
                         "P-P Rx power (mW)"
                     };
                 let values = rx_pow.iter().map(types::ReceiverPower::value);
-                println!("{:>WIDTH$}: [{}]", name, display_list(values));
+                println!("{:>WIDTH$}: [{:0.4}]", name, Joined(values, ","));
             } else {
                 println!("{:>WIDTH$}: {UNSUPPORTED}", "Rx power (mW)");
             }
@@ -595,7 +596,7 @@ async fn transceivers_cmd(
             // Print the transmitter bias current.
             print!("{:>WIDTH$}: ", "Tx bias (mA)");
             if let Some(tx_bias) = &monitors.transmitter_bias_current {
-                println!("[{}]", display_list(tx_bias.iter()));
+                println!("[{:0.4}]", Joined(tx_bias.iter(), ","));
             } else {
                 println!("{UNSUPPORTED}");
             }
@@ -603,7 +604,7 @@ async fn transceivers_cmd(
             // Print the transmitter output power.
             print!("{:>WIDTH$}: ", "Tx power (mW)");
             if let Some(tx_pow) = &monitors.transmitter_power {
-                println!("[{}]", display_list(tx_pow.iter()));
+                println!("[{:0.4}]", Joined(tx_pow.iter(), ","));
             } else {
                 println!("{UNSUPPORTED}");
             }
@@ -840,14 +841,6 @@ fn print_cmis_datapath(
         }
         tw.flush().unwrap();
     }
-}
-
-// Join a list of `Display`able items with `,`. Used in printing per-lane
-// transceiver monitor values
-fn display_list<T: std::fmt::Display>(
-    items: impl Iterator<Item = T>,
-) -> String {
-    items.map(|i| format!("{i:0.4}")).collect::<Vec<_>>().join(",")
 }
 
 async fn led_cmd(client: &Client, led: Led) -> anyhow::Result<()> {
