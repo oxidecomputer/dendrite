@@ -15,6 +15,7 @@ use std::{fmt, thread};
 
 use anyhow::anyhow;
 use anyhow::{Context, bail};
+use futures::FutureExt;
 use oxnet::Ipv4Net;
 use oxnet::Ipv6Net;
 use slog::Drain;
@@ -24,6 +25,7 @@ use dpd_client::Client;
 use dpd_client::ClientInfo;
 use dpd_client::ClientState;
 use dpd_client::types;
+use dpd_types::mcast::MulticastTag;
 use packet::arp;
 use packet::eth;
 use packet::icmp;
@@ -132,6 +134,28 @@ pub async fn get_switch() -> parking_lot::MutexGuard<'static, Switch> {
 }
 
 pub type TestResult = Result<(), anyhow::Error>;
+
+/// Resets multicast groups with `tag` before returning or resuming a panic.
+pub(super) async fn reset_after<T>(
+    switch: &Switch,
+    tag: &MulticastTag,
+    body: impl std::future::Future<Output = T>,
+) -> T {
+    let result = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    let reset = switch.client.multicast_reset_by_tag(tag).await;
+    match (result, reset) {
+        (Ok(output), Ok(_)) => output,
+        (Ok(_), Err(error)) => {
+            panic!("failed to reset multicast tag {tag}: {error:?}")
+        }
+        (Err(panic), reset) => {
+            if let Err(error) = reset {
+                eprintln!("failed to reset multicast tag {tag}: {error:?}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
 
 pub struct TestPacket {
     pub port: PhysPort,

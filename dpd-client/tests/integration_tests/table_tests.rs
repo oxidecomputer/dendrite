@@ -9,9 +9,11 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 
 use ::common::network::MacAddr;
+use ::common::table::TableType;
 use futures::TryStreamExt;
 use oxnet::Ipv4Net;
 use oxnet::Ipv6Net;
+use oxnet::MulticastMac;
 use reqwest::StatusCode;
 
 use dpd_client::ClientInfo;
@@ -20,6 +22,7 @@ use dpd_client::types;
 use dpd_types::mcast::{MulticastTag, UnderlayMulticastIpv6};
 
 use crate::integration_tests::common::prelude::*;
+use crate::integration_tests::common::reset_after;
 
 // The expected sizes of each table.  The values are copied from constants.p4.
 //
@@ -52,9 +55,15 @@ const IPV4_NAT_TABLE_SIZE: usize = 1024; // nat routing table
 const IPV6_NAT_TABLE_SIZE: usize = 1024; // nat routing table
 const IPV4_ARP_SIZE: usize = 512; // arp cache
 const IPV6_NEIGHBOR_SIZE: usize = 512; // ipv6 neighbor cache
-/// The size of the multicast table related to replication on
-/// admin-local (internal) multicast groups.
-const MULTICAST_TABLE_SIZE: usize = 1024;
+const IPV4_EXTERNAL_MULTICAST_GROUPS: usize = 8192;
+const IPV6_EXTERNAL_MULTICAST_GROUPS: usize = 4096;
+const IPV6_UNDERLAY_MULTICAST_GROUPS: usize =
+    IPV4_EXTERNAL_MULTICAST_GROUPS + IPV6_EXTERNAL_MULTICAST_GROUPS;
+const IPV6_MULTICAST_ROUTE_TABLE_SIZE: usize =
+    IPV6_UNDERLAY_MULTICAST_GROUPS + IPV6_EXTERNAL_MULTICAST_GROUPS;
+const MCAST_SOURCE_FILTER_IPV4_SIZE: usize = 4096;
+const MCAST_SOURCE_FILTER_IPV6_SIZE: usize = 2048;
+const SSM_SOURCES_PER_GROUP: usize = 8;
 const MCAST_TAG: &str = "mcast_table_test"; // multicast group tag
 
 // The result of a table insert or delete API operation.
@@ -102,15 +111,41 @@ trait TableTest<I = (), D = ()> {
     async fn count_entries(switch: &Switch) -> usize;
 }
 
-// Verify that we can fill and empty a table, and that it has exactly the
-// capacity that we expect.
+fn assert_table_full_at<T: std::fmt::Debug>(
+    result: OpResult<T>,
+    table: TableType,
+) {
+    let error = result.expect_err("expected a table capacity error");
+    let dpd_client::Error::ErrorResponse(inner) = error else {
+        panic!("Expected an error response exceeding {table}: {error:?}");
+    };
+    assert_eq!(inner.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(
+        inner.message,
+        table.to_string(),
+        "expected {table} to be the full table"
+    );
+}
+
 async fn test_table_capacity<T, I, D>(table_size: usize) -> TestResult
 where
     T: TableTest<I, D>,
     I: std::fmt::Debug,
 {
     let switch = &*get_switch().await;
+    fill_table_capacity::<T, I, D>(switch, table_size).await
+}
 
+// Verify that we can fill and empty a table, and that it has exactly the
+// capacity that we expect.
+async fn fill_table_capacity<T, I, D>(
+    switch: &Switch,
+    table_size: usize,
+) -> TestResult
+where
+    T: TableTest<I, D>,
+    I: std::fmt::Debug,
+{
     // Verify that the table is now empty
     assert_eq!(T::count_entries(switch).await, 0);
 
@@ -524,10 +559,359 @@ impl TableTest<types::MulticastGroupUnderlayResponse, ()>
 #[tokio::test]
 #[ignore]
 async fn test_multicast_replication_table_full() -> TestResult {
-    test_table_capacity::<
-        MulticastReplicationTableTest,
-        types::MulticastGroupUnderlayResponse,
-        (),
-    >(MULTICAST_TABLE_SIZE)
+    let switch = &*get_switch().await;
+    assert_table_sizes(
+        switch,
+        &[
+            (TableType::McastIpv6, IPV6_UNDERLAY_MULTICAST_GROUPS),
+            (TableType::McastEgressDecapPorts, IPV6_UNDERLAY_MULTICAST_GROUPS),
+        ],
+    )
+    .await;
+    let tag = MCAST_TAG.parse().expect("tag should parse");
+    reset_after(
+        switch,
+        &tag,
+        fill_table_capacity::<
+            MulticastReplicationTableTest,
+            types::MulticastGroupUnderlayResponse,
+            (),
+        >(switch, IPV6_UNDERLAY_MULTICAST_GROUPS),
+    )
     .await
+}
+
+async fn assert_table_sizes(switch: &Switch, expected: &[(TableType, usize)]) {
+    for &(table, size) in expected {
+        let dump = switch
+            .client
+            .table_dump(&table.to_string(), false)
+            .await
+            .unwrap_or_else(|error| panic!("dump {table}: {error:?}"));
+        assert_eq!(usize::try_from(dump.size).unwrap(), size, "{table} size");
+    }
+}
+
+fn gen_ipv4_multicast_addr(idx: usize) -> Ipv4Addr {
+    let base_addr: u32 = Ipv4Addr::new(239, 1, 0, 0).into();
+    (base_addr + u32::try_from(idx).unwrap()).into()
+}
+
+fn gen_ipv4_ssm_addr(idx: usize) -> Ipv4Addr {
+    let base_addr: u32 = Ipv4Addr::new(232, 1, 0, 0).into();
+    (base_addr + u32::try_from(idx).unwrap()).into()
+}
+
+fn gen_ipv6_external_addr(idx: usize) -> Ipv6Addr {
+    Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 1, u16::try_from(idx).unwrap())
+}
+
+fn gen_ipv6_ssm_addr(idx: usize) -> Ipv6Addr {
+    Ipv6Addr::new(0xff3e, 0, 0, 0, 0, 0, 0xf000, u16::try_from(idx).unwrap())
+}
+
+fn gen_ipv4_source(idx: usize) -> IpAddr {
+    let base_addr: u32 = Ipv4Addr::new(10, 1, 0, 1).into();
+    IpAddr::V4((base_addr + u32::try_from(idx).unwrap()).into())
+}
+
+fn gen_ipv6_source(idx: usize) -> IpAddr {
+    let last = u16::try_from(idx + 1).unwrap();
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last))
+}
+
+async fn create_underlay(
+    switch: &Switch,
+    idx: usize,
+) -> OpResult<types::MulticastGroupUnderlayResponse> {
+    let underlay = types::MulticastGroupCreateUnderlayEntry {
+        group_ip: gen_ipv6_multicast_addr(idx).try_into().unwrap(),
+        tag: Some(MCAST_TAG.to_string()),
+        members: Vec::new(),
+    };
+    switch.client.multicast_group_create_underlay(&underlay).await
+}
+
+async fn create_external(
+    switch: &Switch,
+    group_ip: IpAddr,
+    underlay_idx: usize,
+    sources: Option<Vec<types::IpSrc>>,
+) -> OpResult<types::MulticastGroupExternalResponse> {
+    let external = types::MulticastGroupCreateExternalEntry {
+        group_ip: group_ip.try_into().unwrap(),
+        tag: Some(MCAST_TAG.to_string()),
+        internal_forwarding: types::ExternalInternalForwarding {
+            nat_target: types::ExternalNatTarget {
+                internal_ip: gen_ipv6_multicast_addr(underlay_idx)
+                    .try_into()
+                    .unwrap(),
+                inner_mac: MacAddr::from(group_ip.derive_multicast_mac())
+                    .into(),
+                vni: 100.try_into().unwrap(),
+            },
+        },
+        external_forwarding: types::ExternalForwarding { vlan_id: None },
+        sources,
+    };
+    switch.client.multicast_group_create_external(&external).await
+}
+
+async fn del_group(switch: &Switch, group_ip: IpAddr) {
+    let tag: MulticastTag = MCAST_TAG.parse().expect("tag should parse");
+    switch
+        .client
+        .multicast_group_delete(&group_ip, &tag)
+        .await
+        .unwrap_or_else(|error| panic!("delete {group_ip}: {error:?}"));
+}
+
+async fn table_actions(switch: &Switch, table: TableType) -> Vec<String> {
+    switch
+        .client
+        .table_dump(&table.to_string(), false)
+        .await
+        .unwrap_or_else(|error| panic!("dump {table}: {error:?}"))
+        .into_inner()
+        .entries
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect()
+}
+
+fn count_actions(actions: &[String], prefix: &str) -> usize {
+    actions.iter().filter(|action| action.starts_with(prefix)).count()
+}
+
+async fn exact_source_entries(switch: &Switch) -> usize {
+    table_actions(switch, TableType::McastIpv4SrcFilter).await.len()
+        + table_actions(switch, TableType::McastIpv6SrcFilter).await.len()
+}
+
+async fn any_source_entries(switch: &Switch) -> usize {
+    table_actions(switch, TableType::McastIpv4AnySource).await.len()
+        + table_actions(switch, TableType::McastIpv6AnySource).await.len()
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_multicast_any_source_table_full() -> TestResult {
+    let switch = &*get_switch().await;
+    assert_table_sizes(
+        switch,
+        &[
+            (TableType::NatIngressIpv4Mcast, IPV4_EXTERNAL_MULTICAST_GROUPS),
+            (TableType::RouteIpv4Mcast, IPV4_EXTERNAL_MULTICAST_GROUPS),
+            (TableType::McastIpv4AnySource, IPV4_EXTERNAL_MULTICAST_GROUPS),
+            (TableType::NatIngressIpv6Mcast, IPV6_EXTERNAL_MULTICAST_GROUPS),
+            (TableType::McastIpv6AnySource, IPV6_EXTERNAL_MULTICAST_GROUPS),
+            (TableType::RouteIpv6Mcast, IPV6_MULTICAST_ROUTE_TABLE_SIZE),
+        ],
+    )
+    .await;
+
+    let tag = MCAST_TAG.parse().expect("tag should parse");
+    reset_after(switch, &tag, async {
+        for idx in 0..IPV6_UNDERLAY_MULTICAST_GROUPS {
+            create_underlay(switch, idx).await.unwrap_or_else(|error| {
+                panic!("create underlay {idx}: {error:?}")
+            });
+        }
+        for idx in 0..IPV4_EXTERNAL_MULTICAST_GROUPS {
+            let group_ip = IpAddr::V4(gen_ipv4_multicast_addr(idx));
+            create_external(switch, group_ip, idx, None)
+                .await
+                .unwrap_or_else(|error| panic!("create {group_ip}: {error:?}"));
+        }
+        for idx in 0..IPV6_EXTERNAL_MULTICAST_GROUPS {
+            let group_ip = IpAddr::V6(gen_ipv6_external_addr(idx));
+            let underlay_idx = IPV4_EXTERNAL_MULTICAST_GROUPS + idx;
+            create_external(switch, group_ip, underlay_idx, None)
+                .await
+                .unwrap_or_else(|error| panic!("create {group_ip}: {error:?}"));
+        }
+
+        for (table, size, action) in [
+            (
+                TableType::McastIpv4AnySource,
+                IPV4_EXTERNAL_MULTICAST_GROUPS,
+                "allow_any_mcastv4",
+            ),
+            (
+                TableType::McastIpv6AnySource,
+                IPV6_EXTERNAL_MULTICAST_GROUPS,
+                "allow_any_mcastv6",
+            ),
+        ] {
+            let actions = table_actions(switch, table).await;
+            assert_eq!(actions.len(), size, "{table} entries");
+            assert_eq!(count_actions(&actions, action), size, "{table}");
+        }
+        assert_eq!(exact_source_entries(switch).await, 0);
+
+        let v6_first = IpAddr::V6(gen_ipv6_external_addr(0));
+        let v6_first_underlay = IPV4_EXTERNAL_MULTICAST_GROUPS;
+        del_group(switch, v6_first).await;
+        let v4_next =
+            IpAddr::V4(gen_ipv4_multicast_addr(IPV4_EXTERNAL_MULTICAST_GROUPS));
+        assert_table_full_at(
+            create_external(switch, v4_next, v6_first_underlay, None).await,
+            TableType::McastIpv4AnySource,
+        );
+        assert_eq!(
+            table_actions(switch, TableType::McastIpv4AnySource).await.len(),
+            IPV4_EXTERNAL_MULTICAST_GROUPS,
+        );
+
+        let v4_first = IpAddr::V4(gen_ipv4_multicast_addr(0));
+        del_group(switch, v4_first).await;
+        create_external(switch, v6_first, v6_first_underlay, None)
+            .await
+            .expect("Should recreate the first IPv6 external group");
+        let v6_next =
+            IpAddr::V6(gen_ipv6_external_addr(IPV6_EXTERNAL_MULTICAST_GROUPS));
+        assert_table_full_at(
+            create_external(switch, v6_next, 0, None).await,
+            TableType::McastIpv6AnySource,
+        );
+        assert_eq!(
+            table_actions(switch, TableType::McastIpv6AnySource).await.len(),
+            IPV6_EXTERNAL_MULTICAST_GROUPS,
+        );
+    })
+    .await;
+
+    assert_eq!(any_source_entries(switch).await, 0);
+    assert_eq!(exact_source_entries(switch).await, 0);
+    Ok(())
+}
+
+struct McastCapacityCase {
+    ssm_group: fn(usize) -> IpAddr,
+    source: fn(usize) -> IpAddr,
+    asm_group: IpAddr,
+    source_filter: TableType,
+    source_action: &'static str,
+    filter_size: usize,
+    any_source: TableType,
+    any_action: &'static str,
+}
+
+async fn check_exact_source_capacity(
+    switch: &Switch,
+    underlay_base: usize,
+    case: McastCapacityCase,
+) {
+    let McastCapacityCase {
+        ssm_group,
+        source,
+        asm_group,
+        source_filter,
+        source_action,
+        filter_size,
+        any_source,
+        any_action,
+    } = case;
+    let ssm_groups = filter_size / SSM_SOURCES_PER_GROUP;
+    let exact = |sources: std::ops::Range<usize>| {
+        Some(sources.map(|idx| types::IpSrc::Exact(source(idx))).collect())
+    };
+
+    for idx in 0..ssm_groups {
+        let underlay_idx = underlay_base + idx;
+        create_underlay(switch, underlay_idx).await.unwrap_or_else(|error| {
+            panic!("create underlay {underlay_idx}: {error:?}")
+        });
+        let group_ip = ssm_group(idx);
+        let first = idx * SSM_SOURCES_PER_GROUP;
+        create_external(
+            switch,
+            group_ip,
+            underlay_idx,
+            exact(first..first + SSM_SOURCES_PER_GROUP),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("create {group_ip}: {error:?}"));
+    }
+    assert!(table_actions(switch, any_source).await.is_empty());
+
+    let next_underlay = underlay_base + ssm_groups;
+    create_underlay(switch, next_underlay).await.unwrap_or_else(|error| {
+        panic!("create underlay {next_underlay}: {error:?}")
+    });
+    assert_table_full_at(
+        create_external(
+            switch,
+            ssm_group(ssm_groups),
+            next_underlay,
+            exact(filter_size..filter_size + 1),
+        )
+        .await,
+        source_filter,
+    );
+    create_external(switch, asm_group, next_underlay, None)
+        .await
+        .unwrap_or_else(|error| panic!("create {asm_group}: {error:?}"));
+
+    let actions = table_actions(switch, source_filter).await;
+    assert_eq!(actions.len(), filter_size, "{source_filter} entries");
+    assert_eq!(count_actions(&actions, source_action), filter_size);
+    let actions = table_actions(switch, any_source).await;
+    assert_eq!(actions.len(), 1, "{any_source} entries");
+    assert_eq!(count_actions(&actions, any_action), 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_multicast_exact_source_table_full() -> TestResult {
+    let switch = &*get_switch().await;
+    assert_table_sizes(
+        switch,
+        &[
+            (TableType::McastIpv4SrcFilter, MCAST_SOURCE_FILTER_IPV4_SIZE),
+            (TableType::McastIpv6SrcFilter, MCAST_SOURCE_FILTER_IPV6_SIZE),
+        ],
+    )
+    .await;
+    assert_eq!(exact_source_entries(switch).await, 0);
+    assert_eq!(any_source_entries(switch).await, 0);
+
+    let tag = MCAST_TAG.parse().expect("tag should parse");
+    reset_after(switch, &tag, async {
+        check_exact_source_capacity(
+            switch,
+            0,
+            McastCapacityCase {
+                ssm_group: |idx| IpAddr::V4(gen_ipv4_ssm_addr(idx)),
+                source: gen_ipv4_source,
+                asm_group: IpAddr::V4(gen_ipv4_multicast_addr(0)),
+                source_filter: TableType::McastIpv4SrcFilter,
+                source_action: "allow_source_mcastv4",
+                filter_size: MCAST_SOURCE_FILTER_IPV4_SIZE,
+                any_source: TableType::McastIpv4AnySource,
+                any_action: "allow_any_mcastv4",
+            },
+        )
+        .await;
+        check_exact_source_capacity(
+            switch,
+            MCAST_SOURCE_FILTER_IPV4_SIZE / SSM_SOURCES_PER_GROUP + 1,
+            McastCapacityCase {
+                ssm_group: |idx| IpAddr::V6(gen_ipv6_ssm_addr(idx)),
+                source: gen_ipv6_source,
+                asm_group: IpAddr::V6(gen_ipv6_external_addr(0)),
+                source_filter: TableType::McastIpv6SrcFilter,
+                source_action: "allow_source_mcastv6",
+                filter_size: MCAST_SOURCE_FILTER_IPV6_SIZE,
+                any_source: TableType::McastIpv6AnySource,
+                any_action: "allow_any_mcastv6",
+            },
+        )
+        .await;
+    })
+    .await;
+
+    assert_eq!(exact_source_entries(switch).await, 0);
+    assert_eq!(any_source_entries(switch).await, 0);
+    Ok(())
 }

@@ -27,7 +27,6 @@ parser IngressParser(
 		meta.ipv4_checksum_err = false;
 		meta.is_switch_address = false;
 		meta.is_mcast = false;
-		meta.allow_source_mcast = false;
 		meta.is_link_local_mcastv6 = false;
 		meta.service_routed = false;
 		meta.nat_egress_hit = false;

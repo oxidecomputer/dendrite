@@ -30,8 +30,8 @@ use super::{
     do_vlan_propagation, mc_group_set, process_membership_changes,
     remove_unwanted_group_members,
     repair::{
-        recover_underlay_after_rollback, repair_pending_external_group,
-        repair_retarget_for_underlay, repair_underlay,
+        recover_underlay_after_rollback, repair_external_for_underlay,
+        repair_pending_external_group, repair_underlay,
     },
     resync_members_from_asic,
     rollback::{GroupCreateRollbackContext, GroupUpdateRollbackContext},
@@ -553,7 +553,7 @@ pub(crate) fn modify_group_underlay(
 
     let members = new_group_info.members;
     if members.is_empty() {
-        repair_retarget_for_underlay(s, &mut mcast, group_ip)?;
+        repair_external_for_underlay(s, &mut mcast, group_ip)?;
         if mcast.pending_repairs.contains_key(&group_key) {
             let group = &mcast.groups[&group_key];
             table::mcast::mcast_route::set_ipv6_entry(

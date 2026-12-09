@@ -15,14 +15,14 @@
 use std::net::IpAddr;
 
 use aal::AsicMulticastOps;
-use dpd_types::mcast::{Direction, UnderlayMulticastIpv6};
+use dpd_types::mcast::{Direction, IpSrc, UnderlayMulticastIpv6};
 use slog::{error, warn};
 
 use super::{
     External, GroupKey, GroupKind, MulticastGroup, MulticastGroupData,
-    Replication, Underlay, UnderlayGroup, apply_each, clear_source_filter,
-    delete_group_from_asic, ensure_bitmap_vlan, mc_group_set,
-    remove_unwanted_source_filters, reprogram_underlay_entries,
+    Replication, SourceFilter, Underlay, UnderlayGroup, apply_each,
+    clear_source_filter, delete_group_from_asic, ensure_bitmap_vlan,
+    mc_group_set, remove_unwanted_source_filters, reprogram_underlay_entries,
     resync_members_from_asic, set_external_route, set_source_filters,
     update_nat_tables,
 };
@@ -48,15 +48,31 @@ pub(super) fn try_underlay_repair(
 }
 
 /// Repair an external group whose NAT entry may still point at this underlay
-/// after a failed change of NAT target.
-pub(super) fn repair_retarget_for_underlay(
+/// after a failed change of NAT target, or a pending external group that
+/// references this underlay.
+///
+/// An underlay update rewrites the decap bitmap with the external group's
+/// stored VLAN. Repair the external group before writing the bitmap.
+/// Otherwise, traffic newly admitted by the failed update could be
+/// forwarded on the stored VLAN.
+pub(super) fn repair_external_for_underlay(
     s: &Switch,
     mcast: &mut MulticastGroupData,
     underlay_ip: UnderlayMulticastIpv6,
 ) -> DpdResult<()> {
-    let external_ip = mcast.pending_repairs.iter().find_map(|(key, repair)| {
-        (repair.nat_repair_target == Some(underlay_ip)).then_some(key.ip())
-    });
+    let external_ip = mcast
+        .pending_repairs
+        .iter()
+        .find_map(|(key, repair)| {
+            (repair.nat_repair_target == Some(underlay_ip)).then_some(key.ip())
+        })
+        .or_else(|| {
+            mcast
+                .nat_target_refs
+                .get(&underlay_ip)
+                .filter(|key| mcast.pending_repairs.contains_key(*key))
+                .map(|key| key.ip())
+        });
     let Some(external_ip) = external_ip else {
         return Ok(());
     };
@@ -113,28 +129,34 @@ pub(super) fn repair_pending_external_group(
     group: External<'_>,
 ) -> DpdResult<()> {
     let group_ip: IpAddr = group.group_ip().into();
-    let Some(repair) = mcast.pending_repairs.get_mut(&group_ip) else {
+    let Some(repair) = mcast.pending_repairs.get(&group_ip) else {
         return Ok(());
     };
     let nat_repair_target = repair.nat_repair_target;
+    let wildcard_cleanup_pending =
+        repair.sources_to_clear.contains(&IpSrc::Any);
     let nat_target = group.nat_target();
     let vlan_id = group.vlan_id();
     let sources = group.sources();
 
-    let cleared =
-        apply_each(repair.sources_to_clear.iter().cloned(), |source| {
-            clear_source_filter(s, group_ip, source)
-        })
-        .map_err(|failures| failures.head.1);
-    if cleared.is_ok() {
-        repair.sources_to_clear.clear();
-    }
-    let repaired = cleared.and_then(|()| {
+    let clear_unwanted_sources =
+        |mcast: &mut MulticastGroupData| -> DpdResult<()> {
+            if let Some(repair) = mcast.pending_repairs.get_mut(&group_ip) {
+                apply_each(repair.sources_to_clear.iter().cloned(), |source| {
+                    clear_source_filter(s, group_ip, source)
+                })
+                .map_err(|failures| failures.head.1)?;
+                repair.sources_to_clear.clear();
+            }
+            remove_unwanted_source_filters(s, group_ip, sources, sources)
+        };
+    let repair_route = |mcast: &mut MulticastGroupData| -> DpdResult<()> {
         repair_pending_underlay_group(s, mcast, nat_target.into())?;
         let underlay = mcast.get_nat_target_group(group_ip, nat_target)?;
         ensure_bitmap_vlan(s, underlay, vlan_id)?;
-        remove_unwanted_source_filters(s, group_ip, sources, sources)?;
-        set_external_route(s, group_ip, vlan_id)?;
+        set_external_route(s, group_ip, vlan_id)
+    };
+    let restore_nat_and_sources = || -> DpdResult<()> {
         if nat_repair_target.is_some() {
             // The attempted NAT target may still receive traffic. Restore
             // the original target before reinstalling the external group's
@@ -147,7 +169,23 @@ pub(super) fn repair_pending_external_group(
             set_source_filters(s, group_ip, sources)?;
             update_nat_tables(s, group_ip, nat_target.into())
         }
-    });
+    };
+
+    let repaired = match sources {
+        SourceFilter::Any => repair_route(mcast)
+            .and_then(|()| update_nat_tables(s, group_ip, nat_target.into()))
+            .and_then(|()| set_source_filters(s, group_ip, sources))
+            .and_then(|()| clear_unwanted_sources(mcast)),
+        SourceFilter::Exact(_) if wildcard_cleanup_pending => {
+            set_source_filters(s, group_ip, sources)
+                .and_then(|()| clear_unwanted_sources(mcast))
+                .and_then(|()| repair_route(mcast))
+                .and_then(|()| restore_nat_and_sources())
+        }
+        SourceFilter::Exact(_) => clear_unwanted_sources(mcast)
+            .and_then(|()| repair_route(mcast))
+            .and_then(|()| restore_nat_and_sources()),
+    };
 
     if let Err(e) = repaired {
         error!(
@@ -175,7 +213,7 @@ pub(super) fn repair_underlay(
     mcast: &mut MulticastGroupData,
     underlay_ip: UnderlayMulticastIpv6,
 ) -> DpdResult<()> {
-    repair_retarget_for_underlay(s, mcast, underlay_ip)?;
+    repair_external_for_underlay(s, mcast, underlay_ip)?;
     repair_pending_underlay_group(s, mcast, underlay_ip)
 }
 

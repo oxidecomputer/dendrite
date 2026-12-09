@@ -671,13 +671,24 @@ control NatIngress (
 		mcast_ipv4_ingress_ctr.count();
 	}
 
-	// Separate table for IPv4 multicast packets that need to be encapsulated.
+	/*
+	 * Separate table for IPv4 multicast packets needing to be encapsulated.
+	 *
+	 * With one 1024-word SRAM block per way, @ways(5) and @pack(2) give
+	 * 10240 match slots for 8192 declared entries. The extra slots aid
+	 * the SDE in placing entries with cuckoo hashing.
+	 *
+	 * See https://github.com/p4lang/p4c/blob/a19f1c3d85a867a6288fd983f7bad505ac47d728/backends/tofino/bf-p4c/mau/resource_estimate.cpp#L382-L404
+	 * and https://github.com/p4lang/p4c/blob/a19f1c3d85a867a6288fd983f7bad505ac47d728/backends/tofino/bf-p4c/common/pragma/pragmas.cpp#L821-L833
+	 */
+	@ways(5)
+	@pack(2)
 	table ingress_ipv4_mcast {
 		key = {
 			hdr.ipv4.dst_addr : exact;
 		}
 		actions = { mcast_forward_ipv4_to; }
-		const size = IPV4_MULTICAST_TABLE_SIZE;
+		const size = IPV4_EXTERNAL_MULTICAST_GROUPS;
 		counters = mcast_ipv4_ingress_ctr;
 	}
 
@@ -693,12 +704,15 @@ control NatIngress (
 
 	// IPv6 counterpart of ingress_ipv4_mcast for IPv6 packets that need to be
 	// encapsulated.
+	//
+	// See the @ways note on ingress_ipv4_mcast in NatIngress.
+	@ways(5)
 	table ingress_ipv6_mcast {
 		key = {
 			hdr.ipv6.dst_addr : exact;
 		}
 		actions = { mcast_forward_ipv6_to; }
-		const size = IPV6_MULTICAST_TABLE_SIZE;
+		const size = IPV6_EXTERNAL_MULTICAST_GROUPS;
 		counters = mcast_ipv6_ingress_ctr;
 	}
 
@@ -1376,13 +1390,16 @@ control MulticastRouter4(
 		ctr.count();
 	}
 
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(5)
+	@pack(2)
 	table tbl {
 		key = {
 			hdr.ipv4.dst_addr : exact;
 		}
 		actions = { forward; forward_vlan; unreachable; }
 		default_action = unreachable;
-		const size = IPV4_MULTICAST_TABLE_SIZE;
+		const size = IPV4_EXTERNAL_MULTICAST_GROUPS;
 		counters = ctr;
 	}
 
@@ -1504,13 +1521,16 @@ control MulticastRouter6 (
 		ctr.count();
 	}
 
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(5)
+	@pack(3)
 	table tbl {
 		key = {
 			hdr.ipv6.dst_addr : exact;
 		}
 		actions = { forward; forward_vlan; unreachable; }
 		default_action = unreachable;
-		const size = IPV6_MULTICAST_TABLE_SIZE;
+		const size = IPV6_MULTICAST_ROUTE_TABLE_SIZE;
 		counters = ctr;
 	}
 
@@ -1676,8 +1696,14 @@ control MulticastIngress (
 	inout ingress_intrinsic_metadata_for_tm_t ig_tm_md)
 {
 	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_ctr;
-	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv4_ssm_ctr;
-	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_ssm_ctr;
+	// The source and any-source counters count table hits. Packets that miss
+	// both tables are dropped with DROP_MULTICAST_SOURCE_FILTERED.
+	// During a widening or narrowing (any-source <-> exact) or pending
+	// repair, a packet can hit both tables and increment both counters.
+	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv4_source_ctr;
+	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_source_ctr;
+	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv4_any_ctr;
+	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_any_ctr;
 
 	// Drop action for IPv4 multicast packets with no group.
 	//
@@ -1705,32 +1731,20 @@ control MulticastIngress (
 		mcast_ipv6_ctr.count();
 	}
 
-	// Drop action for IPv4 multicast packets with no source-specific multicast
-	// group.
-	action drop_mcastv4_filtered_source() {
-		meta.drop_reason = DROP_MULTICAST_SOURCE_FILTERED;
-		meta.dropped = true;
-		mcast_ipv4_ssm_ctr.count();
+	action allow_any_mcastv4() {
+		mcast_ipv4_any_ctr.count();
 	}
 
-	// Drop action for IPv6 multicast packets with no source-specific multicast
-	// group.
-	action drop_mcastv6_filtered_source() {
-		meta.drop_reason = DROP_MULTICAST_SOURCE_FILTERED;
-		meta.dropped = true;
-		mcast_ipv6_ssm_ctr.count();
+	action allow_any_mcastv6() {
+		mcast_ipv6_any_ctr.count();
 	}
 
 	action allow_source_mcastv4() {
-		// Source is allowed for source-specific multicast
-		meta.allow_source_mcast = true;
-		mcast_ipv4_ssm_ctr.count();
+		mcast_ipv4_source_ctr.count();
 	}
 
 	action allow_source_mcastv6() {
-		// Source is allowed for source-specific multicast
-		meta.allow_source_mcast = true;
-		mcast_ipv6_ssm_ctr.count();
+		mcast_ipv6_source_ctr.count();
 	}
 
 	// Configure IPv6 multicast replication with bifurcated design:
@@ -1765,20 +1779,45 @@ control MulticastIngress (
 		mcast_ipv6_ctr.count();
 	}
 
-	table mcast_source_filter_ipv4 {
-		key = {
-			hdr.inner_ipv4.src_addr: lpm;
-			hdr.inner_ipv4.dst_addr: exact;
-		}
-		actions = {
-			allow_source_mcastv4;
-			drop_mcastv4_filtered_source;
-		}
-		default_action = drop_mcastv4_filtered_source;
-		const size = MCAST_SOURCE_FILTER_IPV4_SIZE;
-		counters = mcast_ipv4_ssm_ctr;
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(5)
+	@pack(2)
+	table mcast_any_source_ipv4 {
+		key = { hdr.inner_ipv4.dst_addr: exact; }
+		actions = { allow_any_mcastv4; @defaultonly NoAction; }
+		default_action = NoAction;
+		const size = IPV4_EXTERNAL_MULTICAST_GROUPS;
+		counters = mcast_ipv4_any_ctr;
 	}
 
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(3)
+	@pack(2)
+	table mcast_any_source_ipv6 {
+		key = { hdr.inner_ipv6.dst_addr: exact; }
+		actions = { allow_any_mcastv6; @defaultonly NoAction; }
+		default_action = NoAction;
+		const size = IPV6_EXTERNAL_MULTICAST_GROUPS;
+		counters = mcast_ipv6_any_ctr;
+	}
+
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(3)
+	@pack(2)
+	table mcast_source_filter_ipv4 {
+		key = {
+			hdr.inner_ipv4.src_addr: exact;
+			hdr.inner_ipv4.dst_addr: exact;
+		}
+		actions = { allow_source_mcastv4; @defaultonly NoAction; }
+		default_action = NoAction;
+		const size = MCAST_SOURCE_FILTER_IPV4_SIZE;
+		counters = mcast_ipv4_source_ctr;
+	}
+
+	// See the @ways and @pack note on ingress_ipv4_mcast in NatIngress.
+	@ways(5)
+	@pack(3)
 	table mcast_replication_ipv6 {
 		key = { hdr.ipv6.dst_addr: exact; }
 		actions = {
@@ -1786,22 +1825,21 @@ control MulticastIngress (
 			drop_mcastv6_admin_scoped_no_group;
 		}
 		default_action = drop_mcastv6_admin_scoped_no_group;
-		const size = IPV6_MULTICAST_TABLE_SIZE;
+		const size = IPV6_UNDERLAY_MULTICAST_GROUPS;
 		counters = mcast_ipv6_ctr;
 	}
 
+	// See the @ways note on ingress_ipv4_mcast in NatIngress.
+	@ways(3)
 	table mcast_source_filter_ipv6 {
 		key = {
-			hdr.inner_ipv6.src_addr: lpm;
+			hdr.inner_ipv6.src_addr: exact;
 			hdr.inner_ipv6.dst_addr: exact;
 		}
-		actions = {
-			allow_source_mcastv6;
-			drop_mcastv6_filtered_source;
-		}
-		default_action = drop_mcastv6_filtered_source;
+		actions = { allow_source_mcastv6; @defaultonly NoAction; }
+		default_action = NoAction;
 		const size = MCAST_SOURCE_FILTER_IPV6_SIZE;
-		counters = mcast_ipv6_ssm_ctr;
+		counters = mcast_ipv6_source_ctr;
 	}
 
 	action invalidate_external_grp() {
@@ -1850,25 +1888,28 @@ control MulticastIngress (
 		const size = 6;
 	}
 
-	// Note: SSM tables currently take one extra stage in the pipeline (17->18).
 	apply {
+		// Only Geneve traffic with a multicast inner destination is source
+		// filtered. `any_hit` is assigned true at the start to admit
+        // everything else.
+		bool any_hit = true;
+		bool exact_hit = false;
+
 		if (hdr.geneve.isValid() && hdr.inner_ipv4.isValid()) {
 			// Check if the inner destination address is an IPv4 multicast
 			// address (224.0.0.0/4). Apply source filtering for both SSM
 			// (232.0.0.0/8) and ASM ranges.
 			if (hdr.inner_ipv4.dst_addr[31:28] == 4w0xe) {
-				mcast_source_filter_ipv4.apply();
-			} else {
-				meta.allow_source_mcast = true;
+				any_hit = mcast_any_source_ipv4.apply().hit;
+				exact_hit = mcast_source_filter_ipv4.apply().hit;
 			}
 		} else if (hdr.geneve.isValid() && hdr.inner_ipv6.isValid()) {
 			// Check if the inner destination address is an IPv6 multicast
 			// address (ff00::/8). Apply source filtering for both SSM
 			// (ff3x::/32) and ASM ranges.
 			if (hdr.inner_ipv6.dst_addr[127:120] == 8w0xff) {
-				mcast_source_filter_ipv6.apply();
-			} else {
-				meta.allow_source_mcast = true;
+				any_hit = mcast_any_source_ipv6.apply().hit;
+				exact_hit = mcast_source_filter_ipv6.apply().hit;
 			}
 		} else if (hdr.ipv4.isValid()) {
 			drop_mcastv4_no_group();
@@ -1876,7 +1917,11 @@ control MulticastIngress (
 			drop_mcastv6_no_group();
 		}
 
-		if (hdr.ipv6.isValid() && meta.allow_source_mcast) {
+		if (!any_hit && !exact_hit) {
+			meta.drop_reason = DROP_MULTICAST_SOURCE_FILTERED;
+			meta.dropped = true;
+		} else if (hdr.ipv6.isValid() && hdr.geneve.isValid() &&
+		    (hdr.inner_ipv4.isValid() || hdr.inner_ipv6.isValid())) {
 			mcast_replication_ipv6.apply();
 			mcast_tag_check.apply();
 		}
@@ -1964,6 +2009,8 @@ control MulticastEgress (
 		const size = 1;
 	}
 
+	// See the @ways note on ingress_ipv4_mcast in NatIngress.
+	@ways(7)
 	table tbl_decap_ports {
 		key = {
 			// Matches the `external` multicast group ID.
@@ -1976,7 +2023,7 @@ control MulticastEgress (
 		}
 
 		// Group RIDs == Group IPs
-		const size = IPV6_MULTICAST_TABLE_SIZE;
+		const size = IPV6_UNDERLAY_MULTICAST_GROUPS;
 	}
 
 	action set_port_number(bit<8> port_number) {
