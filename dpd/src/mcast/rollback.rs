@@ -1964,6 +1964,366 @@ mod chaos_tests {
     }
 
     #[test]
+    fn test_external_cleanup_without_listing() {
+        for (group_ip, source_ip, del) in [
+            ("224.1.2.3", "192.0.2.1", false),
+            ("ff0e::1", "2001:db8::1", false),
+            ("224.1.2.3", "192.0.2.1", true),
+            ("ff0e::1", "2001:db8::1", true),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let (switch, _logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let tag = "external-unlisted-cleanup-test";
+            add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    tag,
+                    nat_target,
+                    None,
+                    serde_json::json!([
+                        { "type": "exact", "value": source_ip }
+                    ]),
+                ),
+            )
+            .unwrap();
+            let stored =
+                serde_json::to_value(get_group(&switch, external_ip).unwrap())
+                    .unwrap();
+            let stored_sources = source_filter_prefixes(&switch, external_ip);
+            set_source_filter(&switch, external_ip, IpSrc::Any).unwrap();
+
+            switch.asic_hdl.inject_table_faults_with(
+                source_table,
+                TableOp::EntryList,
+                CallRange::starting_at(1),
+                |_| AsicError::OperationUnsupported,
+            );
+            switch.asic_hdl.inject_table_faults(
+                source_table,
+                TableOp::EntryDel,
+                CallRange::starting_at(2),
+            );
+            switch.asic_hdl.inject_table_faults(
+                source_table,
+                TableOp::EntryUpdate,
+                CallRange::nth(1),
+            );
+            let err = modify_group_external(
+                &switch,
+                ExternalMulticastIp::new(external_ip).unwrap(),
+                tag,
+                MulticastGroupUpdateExternalEntry {
+                    internal_forwarding: ExternalInternalForwarding {
+                        nat_target: nat_target.try_into().unwrap(),
+                    },
+                    external_forwarding: ExternalForwarding { vlan_id: None },
+                    sources: Some(vec![SourceEntry::Any]),
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, DpdError::Unwind { .. }), "{err:?}");
+            assert_eq!(table_usage(&switch, source_table).0, 2);
+
+            let res = if del {
+                del_group(&switch, external_ip, tag)
+            } else {
+                get_group(&switch, external_ip).map(|_| ())
+            };
+            assert!(
+                matches!(
+                    (del, &res),
+                    (true, Err(DpdError::Switch(AsicError::Synthetic(_))))
+                        | (false, Err(DpdError::McastRepairPending(_)))
+                ),
+                "{res:?}"
+            );
+            assert_eq!(
+                nat_target_addr(&switch, external_ip),
+                (!del).then(|| Ipv6Addr::from(underlay_ip).to_string()),
+            );
+            assert_eq!(table_usage(&switch, source_table).0, 2);
+            {
+                let mcast = switch.mcast.lock().unwrap();
+                assert_eq!(
+                    mcast
+                        .pending_repairs
+                        .get(&external_ip)
+                        .map(|repair| repair.sources_to_clear.clone()),
+                    Some(BTreeSet::from([IpSrc::Any])),
+                );
+                assert_eq!(
+                    serde_json::to_value(MulticastGroupResponse::from(
+                        &mcast.groups[&external_ip]
+                    ))
+                    .unwrap(),
+                    stored,
+                );
+                assert_eq!(
+                    mcast.nat_target_refs.get(&underlay_ip).map(GroupKey::ip),
+                    Some(external_ip)
+                );
+            }
+
+            switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryDel);
+            if del {
+                del_group(&switch, external_ip, tag).unwrap();
+                assert_eq!(table_usage(&switch, source_table).0, 0);
+                assert!(route_action(&switch, external_ip).is_none());
+                assert!(nat_target_addr(&switch, external_ip).is_none());
+                let mcast = switch.mcast.lock().unwrap();
+                assert!(!mcast.groups.contains_key(&external_ip));
+                assert!(!mcast.nat_target_refs.contains_key(&underlay_ip));
+            } else {
+                assert_eq!(
+                    serde_json::to_value(
+                        get_group(&switch, external_ip).unwrap()
+                    )
+                    .unwrap(),
+                    stored,
+                );
+                assert_eq!(table_usage(&switch, source_table).0, 1);
+            }
+            assert!(
+                !switch
+                    .mcast
+                    .lock()
+                    .unwrap()
+                    .pending_repairs
+                    .contains_key(&external_ip)
+            );
+
+            switch
+                .asic_hdl
+                .clear_table_faults(source_table, TableOp::EntryList);
+            assert_eq!(
+                source_filter_prefixes(&switch, external_ip),
+                if del { Default::default() } else { stored_sources }
+            );
+        }
+    }
+
+    #[test]
+    fn test_external_create_without_listing() {
+        for (group_ip, source_ip, stray_ip) in [
+            ("224.1.2.3", "192.0.2.1", "192.0.2.3"),
+            ("ff0e::1", "2001:db8::1", "2001:db8::3"),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (route_table, source_table, nat_table) =
+                external_tables(external_ip);
+            let (switch, _logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            let (stale_ip, _) = install_underlay_group_at(
+                &switch,
+                "ff04::124".parse().unwrap(),
+            );
+            let stale_target = external_nat_target(external_ip, stale_ip);
+            match external_ip {
+                IpAddr::V4(group) => {
+                    table::mcast::mcast_nat::set_ipv4_entry(
+                        &switch,
+                        group,
+                        stale_target,
+                    )
+                    .unwrap();
+                    table::mcast::mcast_route::set_ipv4_entry(
+                        &switch,
+                        group,
+                        Some(10),
+                    )
+                    .unwrap();
+                }
+                IpAddr::V6(group) => {
+                    table::mcast::mcast_nat::set_ipv6_entry(
+                        &switch,
+                        group,
+                        stale_target,
+                    )
+                    .unwrap();
+                    table::mcast::mcast_route::set_ipv6_entry(
+                        &switch,
+                        group,
+                        Some(10),
+                    )
+                    .unwrap();
+                }
+            }
+            set_source_filter(
+                &switch,
+                external_ip,
+                IpSrc::Exact(stray_ip.parse().unwrap()),
+            )
+            .unwrap();
+
+            let before = [route_table, nat_table]
+                .map(|table| table_usage(&switch, table));
+            switch.asic_hdl.inject_table_faults_with(
+                source_table,
+                TableOp::EntryList,
+                CallRange::starting_at(1),
+                |_| AsicError::OperationUnsupported,
+            );
+
+            add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    "external-create-unlisted-test",
+                    external_nat_target(external_ip, underlay_ip),
+                    None,
+                    serde_json::json!([
+                        { "type": "exact", "value": source_ip }
+                    ]),
+                ),
+            )
+            .unwrap();
+            switch
+                .asic_hdl
+                .clear_table_faults(source_table, TableOp::EntryList);
+
+            let prefix_len = if external_ip.is_ipv4() { 32 } else { 128 };
+            assert_eq!(
+                source_filter_prefixes(&switch, external_ip),
+                BTreeSet::from([
+                    format!("{source_ip}/{prefix_len}"),
+                    format!("{stray_ip}/{prefix_len}"),
+                ])
+            );
+
+            let tables = [route_table, nat_table];
+            for (table, before) in tables.into_iter().zip(before) {
+                assert_eq!(
+                    table_usage(&switch, table),
+                    (before.0, before.1 + 1, before.2 + 1, before.3),
+                    "{table}"
+                );
+            }
+            assert_eq!(
+                nat_target_addr(&switch, external_ip),
+                Some(Ipv6Addr::from(underlay_ip).to_string()),
+            );
+            assert_eq!(
+                route_action(&switch, external_ip),
+                Some(("forward".to_string(), None))
+            );
+            let mcast = switch.mcast.lock().unwrap();
+            assert!(mcast.groups.contains_key(&external_ip));
+            assert!(mcast.pending_repairs.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_external_create_listing_failure() {
+        for (group_ip, source_ip, stray_ip) in [
+            ("224.1.2.3", "192.0.2.1", "192.0.2.3"),
+            ("ff0e::1", "2001:db8::1", "2001:db8::3"),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let (switch, _logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            set_source_filter(
+                &switch,
+                external_ip,
+                IpSrc::Exact(stray_ip.parse().unwrap()),
+            )
+            .unwrap();
+            switch.asic_hdl.inject_table_faults(
+                source_table,
+                TableOp::EntryList,
+                CallRange::starting_at(1),
+            );
+
+            let res = add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    "external-create-list-failure-test",
+                    external_nat_target(external_ip, underlay_ip),
+                    None,
+                    serde_json::json!([
+                        { "type": "exact", "value": source_ip }
+                    ]),
+                ),
+            );
+            assert!(
+                matches!(res, Err(DpdError::Switch(AsicError::Synthetic(_)))),
+                "{res:?}"
+            );
+            switch
+                .asic_hdl
+                .clear_table_faults(source_table, TableOp::EntryList);
+
+            let prefix_len = if external_ip.is_ipv4() { 32 } else { 128 };
+            assert_eq!(
+                source_filter_prefixes(&switch, external_ip),
+                BTreeSet::from([format!("{stray_ip}/{prefix_len}")])
+            );
+            assert!(nat_target_addr(&switch, external_ip).is_none());
+            assert!(route_action(&switch, external_ip).is_none());
+            let mcast = switch.mcast.lock().unwrap();
+            assert!(!mcast.groups.contains_key(&external_ip));
+            assert!(mcast.pending_repairs.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_delete_unlisted_source_filters() {
+        for (group_ip, first_source, second_source, stray_ip) in [
+            ("224.1.2.3", "192.0.2.1", "192.0.2.2", "192.0.2.3"),
+            ("ff0e::1", "2001:db8::1", "2001:db8::2", "2001:db8::3"),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let (switch, _logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            let tag = "external-delete-unlisted-test";
+            add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    tag,
+                    external_nat_target(external_ip, underlay_ip),
+                    None,
+                    serde_json::json!([
+                        { "type": "exact", "value": first_source },
+                        { "type": "exact", "value": second_source },
+                    ]),
+                ),
+            )
+            .unwrap();
+            set_source_filter(
+                &switch,
+                external_ip,
+                IpSrc::Exact(stray_ip.parse().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(source_filter_prefixes(&switch, external_ip).len(), 3);
+
+            switch.asic_hdl.inject_table_faults_with(
+                source_table,
+                TableOp::EntryList,
+                CallRange::starting_at(1),
+                |_| AsicError::OperationUnsupported,
+            );
+            del_group(&switch, external_ip, tag).unwrap();
+            switch
+                .asic_hdl
+                .clear_table_faults(source_table, TableOp::EntryList);
+
+            let prefix_len = if external_ip.is_ipv4() { 32 } else { 128 };
+            assert_eq!(
+                source_filter_prefixes(&switch, external_ip),
+                BTreeSet::from([format!("{stray_ip}/{prefix_len}")])
+            );
+        }
+    }
+
+    #[test]
     fn test_external_delete_vlan_cleanup_failure_marks_group() {
         for group_ip in ["224.1.2.3", "ff0e::1"] {
             let external_ip: IpAddr = group_ip.parse().unwrap();
@@ -3150,6 +3510,69 @@ mod chaos_tests {
                 group_ip.parse().unwrap(),
                 true,
             );
+        }
+    }
+
+    #[test]
+    fn test_untagged_retarget_restores_only_new_bitmap() {
+        for group_ip in ["224.1.2.3", "ff0e::1"] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (switch, _logs) = chaos_switch(Config::default());
+            let (underlay_ip, _) = install_underlay_group(&switch);
+            let (target_ip, target_key) = install_underlay_group_at(
+                &switch,
+                "ff04::124".parse().unwrap(),
+            );
+            let tag = "external-untagged-retarget-test";
+            let original = add_group_external(
+                &switch,
+                external_entry(
+                    external_ip,
+                    tag,
+                    external_nat_target(external_ip, underlay_ip),
+                    None,
+                    serde_json::Value::Null,
+                ),
+            )
+            .unwrap();
+
+            let old_id = original.external_group_id;
+            let target_id = switch.mcast.lock().unwrap().groups[&target_key]
+                .external_group_id();
+            let target_bitmap = bitmap_entry(&switch, target_id).unwrap();
+            assert!(bitmap_entry(&switch, old_id).is_some(), "{group_ip}");
+            for id in [old_id, target_id] {
+                table::mcast::mcast_egress::clear_bitmap_entry(&switch, id)
+                    .unwrap();
+            }
+
+            modify_group_external(
+                &switch,
+                ExternalMulticastIp::new(external_ip).unwrap(),
+                tag,
+                MulticastGroupUpdateExternalEntry {
+                    internal_forwarding: ExternalInternalForwarding {
+                        nat_target: external_nat_target(external_ip, target_ip)
+                            .try_into()
+                            .unwrap(),
+                    },
+                    external_forwarding: ExternalForwarding { vlan_id: None },
+                    sources: None,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                nat_target_addr(&switch, external_ip),
+                Some(Ipv6Addr::from(target_ip).to_string()),
+                "{group_ip}",
+            );
+            assert_eq!(
+                bitmap_entry(&switch, target_id),
+                Some(target_bitmap),
+                "{group_ip}",
+            );
+            assert!(bitmap_entry(&switch, old_id).is_none(), "{group_ip}");
         }
     }
 
@@ -5516,9 +5939,9 @@ mod chaos_tests {
         let mut with_dup = unsorted.to_vec();
         with_dup.push(unsorted[1].clone());
 
-        for readback in [true, false] {
+        for port_list_supported in [true, false] {
             let mut config = Config::default();
-            if !readback {
+            if !port_list_supported {
                 config
                     .asic_config
                     .mc_config
@@ -5536,26 +5959,39 @@ mod chaos_tests {
                 },
             )
             .unwrap();
-            assert_eq!(created.members, sorted, "readback={readback}");
-            assert_consistent_membership(&switch, &sorted, readback);
+            assert_eq!(
+                created.members, sorted,
+                "port_list_supported={port_list_supported}"
+            );
+            assert_consistent_membership(&switch, &sorted, port_list_supported);
 
             let updated = put_membership(&switch, &with_dup).unwrap();
-            assert_eq!(updated.members, sorted, "readback={readback}");
-            assert_consistent_membership(&switch, &sorted, readback);
+            assert_eq!(
+                updated.members, sorted,
+                "port_list_supported={port_list_supported}"
+            );
+            assert_consistent_membership(&switch, &sorted, port_list_supported);
         }
     }
 
     fn assert_consistent_membership(
         switch: &Switch,
         expected: &[MulticastGroupMember],
-        readback: bool,
+        port_list_supported: bool,
     ) {
-        assert_eq!(stored_membership(switch), expected, "readback={readback}");
+        assert_eq!(
+            stored_membership(switch),
+            expected,
+            "port_list_supported={port_list_supported}"
+        );
         for (reader, read) in READERS.into_iter().zip(read_memberships(switch))
         {
-            assert_eq!(read, expected, "{reader:?} readback={readback}");
+            assert_eq!(
+                read, expected,
+                "{reader:?} port_list_supported={port_list_supported}"
+            );
         }
-        if readback {
+        if port_list_supported {
             assert_eq!(
                 asic_membership(switch),
                 expected_membership(switch, expected)
@@ -5767,7 +6203,7 @@ mod chaos_tests {
     }
 
     fn underlay_read_restores_tables(reader: Reader) {
-        for (failed_table, readback) in [
+        for (failed_table, port_list_supported) in [
             (TableType::McastIpv6, true),
             (TableType::McastEgressDecapPorts, true),
             (TableType::RouteIpv6Mcast, true),
@@ -5777,7 +6213,7 @@ mod chaos_tests {
         ] {
             let members = membership_members();
             let mut config = Config::default();
-            if !readback {
+            if !port_list_supported {
                 config
                     .asic_config
                     .mc_config
@@ -5843,7 +6279,7 @@ mod chaos_tests {
                     .pending_repairs
                     .contains_key(&GroupKey::underlay(membership_group_ip()))
             );
-            if readback {
+            if port_list_supported {
                 assert_eq!(
                     asic_membership(&switch),
                     expected_membership(&switch, &members),
@@ -5851,7 +6287,9 @@ mod chaos_tests {
             }
 
             switch.asic_hdl.clear_table_faults(failed_table, TableOp::EntryAdd);
-            let context = format!("{reader:?}, {failed_table}, {readback}");
+            let context = format!(
+                "{reader:?}, {failed_table}, port_list_supported={port_list_supported}"
+            );
             let expected = members.iter().cloned().collect::<HashSet<_>>();
             assert_eq!(
                 read_membership(&switch, reader)
@@ -6575,9 +7013,9 @@ mod chaos_tests {
         let [kept_member, _, _] = membership_members();
         let tgt_members = [kept_member];
 
-        for readback in [true, false] {
+        for port_list_supported in [true, false] {
             let mut config = Config::default();
-            if !readback {
+            if !port_list_supported {
                 config
                     .asic_config
                     .mc_config
@@ -6611,7 +7049,7 @@ mod chaos_tests {
             );
             assert!(is_synthetic(&unwind.head, McOp::McPortRemove), "{err:?}");
 
-            if readback {
+            if port_list_supported {
                 assert_eq!(
                     asic_membership(&switch),
                     expected_membership(&switch, &tgt_members),

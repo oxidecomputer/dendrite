@@ -63,7 +63,7 @@ impl Chaos {
     /// Return a chaos error according to the underlying probability value.
     pub fn unfurled(&self, log: &Logger, message: &str) -> AsicResult<()> {
         if self.value > random() {
-            slog::error!(log, "chaos error: {}", message);
+            slog::error!(log, "chaos error: {message}");
             return Err(AsicError::Synthetic(message.into()));
         }
         Ok(())
@@ -150,7 +150,7 @@ impl TableChaos {
         if let Some(value) = self.values.get(&id)
             && *value > random()
         {
-            slog::error!(log, "chaos table error: {}", message);
+            slog::error!(log, "chaos table error: {message}");
             return Err(AsicError::Synthetic(message.into()));
         }
         Ok(())
@@ -203,6 +203,7 @@ pub enum TableOp {
     EntryAdd,
     EntryUpdate,
     EntryDel,
+    EntryList,
     /// Remove the entry, then fail. The SDE can report an error for a delete
     /// that already took effect, and rollback has to restore that entry.
     EntryDelAfterRemove,
@@ -218,6 +219,7 @@ impl fmt::Display for TableOp {
             Self::EntryAdd => "table_entry_add",
             Self::EntryUpdate => "table_entry_update",
             Self::EntryDel => "table_entry_del",
+            Self::EntryList => "table_entry_list",
             Self::EntryDelAfterRemove => "table_entry_del_after_remove",
             Self::Occupancy => "table_occupancy",
             Self::ClearAfterRemove => "table_clear_after_remove",

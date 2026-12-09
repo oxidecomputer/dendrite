@@ -59,6 +59,7 @@ use slog::{debug, error, warn};
 
 use crate::{
     Switch, table,
+    table::mcast::mcast_egress::{PortBitmap, decap_port_index},
     types::{DpdError, DpdResult, after_unwind},
 };
 
@@ -420,7 +421,7 @@ impl MulticastGroup {
     fn widened_external_bitmap(
         &self,
         new_members: &[MulticastGroupMember],
-    ) -> Option<table::mcast::mcast_egress::PortBitmap> {
+    ) -> Option<PortBitmap> {
         let current = create_port_bitmap(self.members(), Direction::External);
         let widened = create_port_bitmap(
             self.members().chain(new_members),
@@ -589,6 +590,8 @@ impl MulticastGroupData {
 
     fn mark_pending(&mut self, keys: impl IntoIterator<Item = GroupKey>) {
         for key in keys {
+            // Preserve any repair already pending for this group, with its
+            // `nat_repair_target` and `sources_to_clear`.
             self.pending_repairs.entry(key).or_default();
         }
     }
@@ -1086,8 +1089,11 @@ fn clear_source_filter(
     SourceFilterKey::new(group_ip, source).and_then(|key| key.clear(s))
 }
 
-/// Remove ASIC source-filter entries for `group_ip` that are not in
-/// `sources`.
+/// Remove ASIC source-filter entries for `group_ip` whose source is not
+/// included in `sources`.
+///
+/// When the backend can't list entries, clear only the sources in
+/// `old_sources` that are not held within `sources`.
 fn remove_unwanted_source_filters(
     s: &Switch,
     group_ip: IpAddr,
@@ -1147,22 +1153,44 @@ fn set_source_filters(
     keys.into_iter().try_for_each(|key| key.set(s))
 }
 
-/// Delete every route, NAT, and source-filter entry identified by `group_ip`,
-/// all before an external group is created at that address.
+/// Clear leftover entries on the switch for `group_ip` before programming
+/// an external group.
 ///
-/// When group creation fails, a rollback failure can leave entries around
-/// without stored ownership. A leftover NAT entry could keep sending this
-/// address's traffic to a stale target, and a leftover source filter could
-/// keep admitting source traffic a group should no longer allow.
+/// We remove source-filter entries when the backend supports listing them,
+/// clearing any NAT and route entries by group address.
+///
+/// On SoftNPU, dpd skips source-filter cleanup because it clears the tables
+/// with `TableClear` at startup. If creation rollback encounters a failure,
+/// dpd retains the group and its source keys for repair, rejecting other
+/// creation attempts at that address. A filter added outside of dpd
+/// (after startup) can remain active when the group is created and continue
+/// to admit packets that the new filter would drop.
 fn clear_external_entries(s: &Switch, group_ip: IpAddr) -> DpdResult<()> {
+    let sources_cleared = match group_ip {
+        IpAddr::V4(ipv4) => {
+            table::mcast::mcast_src_filter::clear_ipv4_group_entries(s, ipv4)
+        }
+        IpAddr::V6(ipv6) => {
+            table::mcast::mcast_src_filter::clear_ipv6_group_entries(s, ipv6)
+        }
+    };
+    match sources_cleared {
+        Ok(()) => {}
+        Err(DpdError::Switch(AsicError::OperationUnsupported)) => debug!(
+            s.log,
+            "source filter listing unsupported, skipping stale source \
+             filter clear";
+            "group_ip" => %group_ip,
+        ),
+        Err(e) => return Err(e),
+    }
+
     match group_ip {
         IpAddr::V4(ipv4) => {
-            table::mcast::mcast_src_filter::clear_ipv4_group_entries(s, ipv4)?;
             table::mcast::mcast_nat::clear_ipv4_entry(s, ipv4)?;
             table::mcast::mcast_route::clear_ipv4_entry(s, ipv4)
         }
         IpAddr::V6(ipv6) => {
-            table::mcast::mcast_src_filter::clear_ipv6_group_entries(s, ipv6)?;
             table::mcast::mcast_nat::clear_ipv6_entry(s, ipv6)?;
             table::mcast::mcast_route::clear_ipv6_entry(s, ipv6)
         }
@@ -1831,11 +1859,11 @@ fn update_nat_tables(
 fn create_port_bitmap<'a>(
     members: impl IntoIterator<Item = &'a MulticastGroupMember>,
     direction: Direction,
-) -> table::mcast::mcast_egress::PortBitmap {
-    let mut port_bitmap = table::mcast::mcast_egress::PortBitmap::new();
+) -> PortBitmap {
+    let mut port_bitmap = PortBitmap::new();
     for member in members {
         if member.direction == direction {
-            port_bitmap.add_port(member.port_id.as_u8());
+            port_bitmap.add_port(decap_port_index(member.port_id));
         }
     }
     port_bitmap
@@ -1845,7 +1873,7 @@ fn create_port_bitmap<'a>(
 mod tests {
     use std::{ops::Bound, thread};
 
-    use common::ports::RearPort;
+    use common::ports::{InternalPort, QsfpPort, RearPort};
     use dpd_types::link::LinkId;
     use dpd_types::mcast::{
         ExactSource, MAX_TAG_LENGTH, MulticastGroupCreateExternalEntry,
@@ -2079,50 +2107,49 @@ mod tests {
     fn test_create_port_bitmap_filters_by_direction() {
         let members = vec![
             MulticastGroupMember {
+                port_id: QsfpPort::new(0).unwrap().into(),
+                link_id: LinkId(0),
+                direction: Direction::External,
+            },
+            MulticastGroupMember {
+                port_id: RearPort::new(0).unwrap().into(),
+                link_id: LinkId(0),
+                direction: Direction::Underlay,
+            },
+            MulticastGroupMember {
                 port_id: RearPort::new(1).unwrap().into(),
                 link_id: LinkId(0),
                 direction: Direction::External,
             },
             MulticastGroupMember {
-                port_id: RearPort::new(2).unwrap().into(),
+                port_id: InternalPort::new(0).unwrap().into(),
                 link_id: LinkId(0),
                 direction: Direction::Underlay,
             },
-            MulticastGroupMember {
-                port_id: RearPort::new(3).unwrap().into(),
-                link_id: LinkId(0),
-                direction: Direction::External,
-            },
         ];
 
-        // External bitmap should only contain ports 1 and 3
         let external_bitmap = create_port_bitmap(&members, Direction::External);
-        assert!(external_bitmap.contains_port(1));
-        assert!(!external_bitmap.contains_port(2));
-        assert!(external_bitmap.contains_port(3));
+        assert_eq!(external_bitmap, PortBitmap::from([1, 2, 0, 0, 0, 0, 0, 0]));
 
-        // Underlay bitmap should only contain port 2
         let underlay_bitmap = create_port_bitmap(&members, Direction::Underlay);
-        assert!(!underlay_bitmap.contains_port(1));
-        assert!(underlay_bitmap.contains_port(2));
-        assert!(!underlay_bitmap.contains_port(3));
+        assert_eq!(underlay_bitmap, PortBitmap::from([0, 1, 1, 0, 0, 0, 0, 0]));
     }
 
     #[test]
     fn test_create_port_bitmap_all_same_direction() {
         let members = vec![
             MulticastGroupMember {
-                port_id: RearPort::new(5).unwrap().into(),
+                port_id: QsfpPort::new(5).unwrap().into(),
                 link_id: LinkId(0),
                 direction: Direction::External,
             },
             MulticastGroupMember {
-                port_id: RearPort::new(10).unwrap().into(),
+                port_id: QsfpPort::new(10).unwrap().into(),
                 link_id: LinkId(0),
                 direction: Direction::External,
             },
             MulticastGroupMember {
-                port_id: RearPort::new(15).unwrap().into(),
+                port_id: QsfpPort::new(15).unwrap().into(),
                 link_id: LinkId(0),
                 direction: Direction::External,
             },
