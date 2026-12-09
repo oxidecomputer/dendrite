@@ -75,6 +75,7 @@ pub const COUNTER_IDS: &[CounterId] = &[
     CounterId::EgressPipeline(EgressCounterId::MulticastExt),
     CounterId::EgressPipeline(EgressCounterId::MulticastLL),
     CounterId::EgressPipeline(EgressCounterId::MulticastUL),
+    CounterId::EgressPipeline(EgressCounterId::MulticastUserspace),
     CounterId::IngressPipeline(IngressCounterId::MulticastDrop),
 ];
 
@@ -202,6 +203,7 @@ enum DropReason {
     DropSctp,
     MulticastTtlExceeded,
     Ipv4Fragment,
+    UnexpectedSidecarHdr,
 }
 
 impl TryFrom<u8> for DropReason {
@@ -239,6 +241,7 @@ impl TryFrom<u8> for DropReason {
             27 => Ok(DropReason::DropSctp),
             28 => Ok(DropReason::MulticastTtlExceeded),
             29 => Ok(DropReason::Ipv4Fragment),
+            30 => Ok(DropReason::UnexpectedSidecarHdr),
             x => Err(format!("Unrecognized drop reason: {x}")),
         }
     }
@@ -290,6 +293,9 @@ fn reason_label(ctr: u8) -> Result<Option<String>, String> {
             "multicast_ttl_exceeded".to_string()
         }
         DropReason::Ipv4Fragment => "ipv4_fragment".to_string(),
+        DropReason::UnexpectedSidecarHdr => {
+            "unexpected_sidecar_hdr".to_string()
+        }
     };
     Ok(Some(label))
 }
@@ -358,7 +364,8 @@ pub async fn get_values(
                 | EgressCounterId::Multicast
                 | EgressCounterId::MulticastExt
                 | EgressCounterId::MulticastLL
-                | EgressCounterId::MulticastUL,
+                | EgressCounterId::MulticastUL
+                | EgressCounterId::MulticastUserspace,
             ) => port_label(switch, idx.idx).await,
         };
 
