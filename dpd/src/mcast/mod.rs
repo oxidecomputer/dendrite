@@ -70,7 +70,7 @@ mod repair;
 mod rollback;
 
 use repair::{
-    recover_underlay_after_rollback, repair_retarget_for_underlay,
+    recover_underlay_after_rollback, repair_external_for_underlay,
     try_underlay_repair,
 };
 use rollback::{
@@ -664,7 +664,7 @@ fn delete_underlay_group(
     mcast: &mut MulticastGroupData,
     underlay_ip: UnderlayMulticastIpv6,
 ) -> DpdResult<()> {
-    repair_retarget_for_underlay(s, mcast, underlay_ip)?;
+    repair_external_for_underlay(s, mcast, underlay_ip)?;
     let key = GroupKey::underlay(underlay_ip);
     let group = mcast.groups[&key].clone();
     let Some(underlay) = group.as_underlay() else {
@@ -1632,33 +1632,18 @@ fn update_external_tables(
     let mut original_nat = None;
     let mut attempted_sources = 0;
 
-    // `?` exits only the closure. Rollback uses the writes recorded as
-    // they were attempted.
-    //
-    // Updates prune unwanted source entries before installing new ones.
-    //
-    // A widening (exact -> any translation) with the same NAT target and VLAN
-    // installs the any-source entry first to avoid a gap for already-allowed,
-    // flowing traffic.
-    //
-    // With a forwarding change in the same request, we prune first,
-    // preventing newly permissible traffic from using the old NAT target or
-    // VLAN.
-    let source_only_widening = matches!(new_sources, SourceFilter::Any)
-        && !matches!(old_sources, SourceFilter::Any)
-        && group_entry.nat_target() == Some(new_nat_target)
-        && group_entry.vlan_id() == new_vlan_id;
     let mut set_new_sources = || {
         new_sources.iter().try_for_each(|source| {
             attempted_sources += 1;
             set_source_filter(s, group_ip, source)
         })
     };
-    let res = (|| {
-        if source_only_widening {
-            set_new_sources()?;
-        }
-        remove_unwanted_source_filters(s, group_ip, old_sources, new_sources)?;
+    let remove_unwanted = || {
+        remove_unwanted_source_filters(s, group_ip, old_sources, new_sources)
+    };
+    // `?` exits only the closure. Rollback uses the writes recorded as
+    // they were attempted.
+    let mut switch_forwarding = || -> DpdResult<()> {
         set_external_route(s, group_ip, new_vlan_id)?;
         if let Some(update) = target_bitmap {
             attempted_bitmap = Some(update);
@@ -1674,11 +1659,32 @@ fn update_external_tables(
             attempted_stale = Some(group);
             ensure_bitmap_vlan(s, group, None)?;
         }
-        if source_only_widening {
-            return Ok(());
-        }
-        set_new_sources()
-    })();
+        Ok(())
+    };
+
+    // During a successful update, sources allowed by both filters remain
+    // admissible. We stop admitting dropped sources before changing the
+    // route, bitmap VLAN, and NAT target, and admit additional sources
+    // after these updates complete.
+    //
+    // - for any -> exact: install the exact entries and remove the wildcard
+    //   before updating forwarding.
+    // - for exact -> any: update forwarding and install the wildcard, then
+    //   prune the exact entries it subsumes.
+    // - for exact -> exact: prune dropped sources and update forwarding, then
+    //   install new sources.
+    let res = match (old_sources, new_sources) {
+        (SourceFilter::Any, SourceFilter::Exact(_)) => set_new_sources()
+            .and_then(|()| remove_unwanted())
+            .and_then(|()| switch_forwarding()),
+        (SourceFilter::Exact(_), SourceFilter::Any) => switch_forwarding()
+            .and_then(|()| set_new_sources())
+            .and_then(|()| remove_unwanted()),
+        (SourceFilter::Any, SourceFilter::Any)
+        | (SourceFilter::Exact(_), SourceFilter::Exact(_)) => remove_unwanted()
+            .and_then(|()| switch_forwarding())
+            .and_then(|()| set_new_sources()),
+    };
 
     let Err(e) = res else { return Ok(()) };
     let rollback_ctx =
@@ -1687,31 +1693,112 @@ fn update_external_tables(
         new_sources.iter().take(attempted_sources),
         old_sources,
     );
-    let cleared = rollback_ctx.clear_added_source_filters(&sources_to_clear);
-    if cleared.is_ok() {
-        sources_to_clear.clear();
-    }
-    let (restored, nat_repair_target) =
-        if cleared.is_err() && original_nat.is_some() {
-            (Ok(()), Some(new_nat_target.into()))
-        } else {
-            rollback_ctx.restore_retarget(
-                attempted_bitmap,
-                original_nat,
-                new_nat_target,
-                attempted_stale,
-            )
-        };
-    let underlay_repair_needed =
-        restored.is_err() || nat_repair_target.is_some();
-    let error = after_unwind(after_unwind(e, cleared), restored);
-    let sources_to_restore = match nat_repair_target {
-        Some(_) => None,
-        None => Some(old_sources),
+    let restore_forwarding = || {
+        let (restored, nat_repair_target) = rollback_ctx.restore_retarget(
+            attempted_bitmap,
+            original_nat,
+            new_nat_target,
+            attempted_stale,
+        );
+        let underlay_repair_needed =
+            restored.is_err() || nat_repair_target.is_some();
+        let restored =
+            restored.and_then(|()| rollback_ctx.restore_fwding_tables());
+        (restored, nat_repair_target, underlay_repair_needed)
     };
-    let error = rollback_ctx.rollback_external(error, sources_to_restore);
+    // When source rollback fails with an unchanged NAT target, mark only
+    // the external group for pending repair. Resyncing the underlay first
+    // could restore the stored VLAN while added sources are still admitted.
+    let defer_to_repair = |e: DpdError, unwind: DpdError| {
+        let nat_repair_target = original_nat.map(|_| new_nat_target.into());
+        (
+            after_unwind(e, Err(unwind)),
+            nat_repair_target,
+            nat_repair_target.is_some(),
+        )
+    };
+
+    // Roll back narrowing by restoring forwarding before reinstalling the
+    // wildcard. To undo widening, reinstall the exact entries, then clear
+    // the wildcard before restoring forwarding. If restoring an exact entry
+    // fails, the wildcard remains installed, as the attempted filter admits
+    // every source.
+    //
+    // For exact -> exact, clear the added entries, restore forwarding,
+    // and then reinstall the dropped ones.
+    //
+    // OPTE applies each sled subscriber's source filter. Copies decapped
+    // for external members rely on the switch's ingress source filter.
+    // If a restore fails, defer dependent writes to repair. Otherwise,
+    // traffic could reach the wrong NAT target or VLAN.
+    //
+    // See <https://github.com/oxidecomputer/opte/blob/b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5/xde/src/xde.rs#L132-L137>.
+    let (err, nat_repair_target, underlay_repair_needed) =
+        match (old_sources, new_sources) {
+            (SourceFilter::Any, SourceFilter::Exact(_)) => {
+                let (restored, nat_repair_target, underlay_repair_needed) =
+                    restore_forwarding();
+                let res = restored.and_then(|()| {
+                    rollback_ctx.restore_replaced_sources(
+                        old_sources,
+                        &mut sources_to_clear,
+                    )
+                });
+                (
+                    after_unwind(e, res),
+                    nat_repair_target,
+                    underlay_repair_needed,
+                )
+            }
+            (SourceFilter::Exact(_), SourceFilter::Any) => {
+                match rollback_ctx.restore_replaced_sources(
+                    old_sources,
+                    &mut sources_to_clear,
+                ) {
+                    Ok(()) => {
+                        let (
+                            restored,
+                            nat_repair_target,
+                            underlay_repair_needed,
+                        ) = restore_forwarding();
+                        (
+                            after_unwind(e, restored),
+                            nat_repair_target,
+                            underlay_repair_needed,
+                        )
+                    }
+                    Err(unwind) => defer_to_repair(e, unwind),
+                }
+            }
+            (SourceFilter::Any, SourceFilter::Any)
+            | (SourceFilter::Exact(_), SourceFilter::Exact(_)) => {
+                match rollback_ctx.clear_added_source_filters(&sources_to_clear)
+                {
+                    Ok(()) => {
+                        sources_to_clear.clear();
+                        let (
+                            restored,
+                            nat_repair_target,
+                            underlay_repair_needed,
+                        ) = restore_forwarding();
+                        let res = restored.and_then(|()| {
+                            rollback_ctx.restore_replaced_sources(
+                                old_sources,
+                                &mut sources_to_clear,
+                            )
+                        });
+                        (
+                            after_unwind(e, res),
+                            nat_repair_target,
+                            underlay_repair_needed,
+                        )
+                    }
+                    Err(unwind) => defer_to_repair(e, unwind),
+                }
+            }
+        };
     Err(ExternalUpdateFailure {
-        error,
+        error: err,
         repair: PendingRepair { nat_repair_target, sources_to_clear },
         underlay_repair_needed,
     })

@@ -1698,8 +1698,8 @@ control MulticastIngress (
 	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_ctr;
 	// The source and any-source counters count table hits. Packets that miss
 	// both tables are dropped with DROP_MULTICAST_SOURCE_FILTERED.
-	// During a widening (exact -> any-source) or pending repair, a packet
-	// can hit both tables and increment both counters.
+	// During a widening or narrowing (any-source <-> exact) or pending
+	// repair, a packet can hit both tables and increment both counters.
 	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv4_source_ctr;
 	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv6_source_ctr;
 	DirectCounter<bit<32>>(CounterType_t.PACKETS_AND_BYTES) mcast_ipv4_any_ctr;

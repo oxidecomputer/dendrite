@@ -595,7 +595,7 @@ impl<'a> GroupUpdateRollbackContext<'a> {
         )
     }
 
-    fn restore_fwding_tables(&self) -> DpdResult<()> {
+    pub(super) fn restore_fwding_tables(&self) -> DpdResult<()> {
         let restore_vlan_id = match &self.original_group.kind {
             GroupKind::External(external) => external.vlan_id,
             GroupKind::Underlay(_) => self.table_vlan_id,
@@ -626,14 +626,18 @@ impl<'a> GroupUpdateRollbackContext<'a> {
         }))
     }
 
-    pub(super) fn rollback_external(
+    pub(super) fn restore_replaced_sources(
         &self,
-        err: DpdError,
-        sources_to_restore: Option<&SourceFilter>,
-    ) -> DpdError {
-        let unwind = sources_to_restore
-            .map_or(Ok(()), |sources| self.restore_source_filters(sources));
-        after_unwind(after_unwind(err, unwind), self.restore_fwding_tables())
+        old_sources: &SourceFilter,
+        sources_to_clear: &mut BTreeSet<IpSrc>,
+    ) -> DpdResult<()> {
+        let res = self
+            .restore_source_filters(old_sources)
+            .and_then(|()| self.clear_added_source_filters(sources_to_clear));
+        if res.is_ok() {
+            sources_to_clear.clear();
+        }
+        res
     }
 
     /// Restore the NAT target and bitmap VLANs after a failed update.
@@ -1657,8 +1661,8 @@ mod chaos_tests {
     /// Check rollback for VLAN changes and NAT retargets on `external_ip`.
     ///
     /// When `target_changed` is set, we retarget and keep the VLAN. The
-    /// other case changes the VLAN. Both cases replace a source with the
-    /// table at capacity.
+    /// other case changes the VLAN. Both cases narrow the any-source filter to
+    /// one exact source.
     ///
     /// The NAT write uses the same destination key in both cases. Inject a
     /// failure on that write unless `fail_old_bitmap` is set. That case
@@ -1697,10 +1701,6 @@ mod chaos_tests {
         let before_bitmap =
             table_usage(&switch, TableType::McastEgressDecapPorts);
         let before_nat = forwarding_table_snapshot(&switch, nat_table);
-        {
-            let mut table = switch.table_get(source_table).unwrap();
-            table.usage.size = table.usage.occupancy;
-        }
         let before_filters = forwarding_table_snapshot(&switch, source_table);
         if fail_old_bitmap {
             switch.asic_hdl.inject_table_faults(
@@ -1853,12 +1853,58 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_external_failed_unwind_repairs_on_read() {
+    fn test_external_narrowing_installs_exact_first() {
         for (group_ip, source_ip) in
             [("224.1.2.3", "192.0.2.1"), ("ff0e::1", "2001:db8::1")]
         {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
+            let requested_sources =
+                exact_source_entries(&[source_ip.parse().unwrap()]);
+            let fault =
+                (wildcard_table, TableOp::EntryDel, CallRange::starting_at(1));
+            for (retarget, vlan_id) in [(false, 10), (false, 20), (true, 10)] {
+                let context = format!(
+                    "{external_ip}: retarget={retarget} vlan={vlan_id}"
+                );
+                let (switch, underlay_keys, before_tables, before_usage, err) =
+                    fail_filter_update(
+                        external_ip,
+                        &serde_json::Value::Null,
+                        &requested_sources,
+                        retarget,
+                        vlan_id,
+                        &[fault],
+                    );
+                assert!(
+                    matches!(
+                        err,
+                        DpdError::Switch(AsicError::Synthetic(ref op))
+                            if *op == TableOp::EntryDel.to_string()
+                    ),
+                    "{context}: {err:?}"
+                );
+                let (occupancy, inserts, deletes, updates) = before_usage;
+                assert_eq!(
+                    table_usage(&switch, source_table),
+                    (occupancy, inserts + 1, deletes + 1, updates),
+                    "{context}"
+                );
+                let after_rollback_tables =
+                    external_table_state(&switch, external_ip, &underlay_keys);
+                assert_eq!(after_rollback_tables, before_tables, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_external_failed_unwind_repairs_on_read() {
+        for (group_ip, source_ip) in
+            [("224.1.2.3", "192.0.2.1"), ("ff0e::1", "2001:db8::1")]
+        {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, _, nat_table) = external_tables(external_ip);
             let wildcard_table = any_source_table(external_ip);
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, underlay_key) = install_underlay_group(&switch);
@@ -1885,13 +1931,16 @@ mod chaos_tests {
             let stored_sources = source_filter_prefixes(&switch, external_ip);
             let stored_route = route_action(&switch, external_ip);
 
-            for table in [source_table, wildcard_table] {
-                switch.asic_hdl.inject_table_faults(
-                    table,
-                    TableOp::EntryAdd,
-                    CallRange::starting_at(1),
-                );
-            }
+            switch.asic_hdl.inject_table_faults(
+                wildcard_table,
+                TableOp::EntryAdd,
+                CallRange::starting_at(1),
+            );
+            switch.asic_hdl.inject_table_faults(
+                nat_table,
+                TableOp::EntryUpdate,
+                CallRange::nth(1),
+            );
             let update = || MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
                     nat_target: NatTarget {
@@ -1936,9 +1985,9 @@ mod chaos_tests {
             let listed = get_range(&switch, None, 1, Some(tag)).unwrap();
             assert_eq!(serde_json::to_value(&listed[0]).unwrap(), stored);
 
-            for table in [source_table, wildcard_table] {
-                switch.asic_hdl.clear_table_faults(table, TableOp::EntryAdd);
-            }
+            switch
+                .asic_hdl
+                .clear_table_faults(wildcard_table, TableOp::EntryAdd);
             let repaired = get_range(&switch, None, 3, None)
                 .unwrap()
                 .into_iter()
@@ -1951,6 +2000,690 @@ mod chaos_tests {
             );
             assert_eq!(route_action(&switch, external_ip), stored_route);
             assert!(switch.mcast.lock().unwrap().pending_repairs.is_empty());
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ExternalTableState {
+        sources: BTreeSet<String>,
+        route: Option<(String, Option<String>)>,
+        nat: serde_json::Value,
+        bitmaps:
+            Vec<Option<(table::mcast::mcast_egress::PortBitmap, Option<u16>)>>,
+    }
+
+    fn external_table_state(
+        switch: &Switch,
+        external_ip: IpAddr,
+        underlay_keys: &[GroupKey],
+    ) -> ExternalTableState {
+        let (_, _, nat_table) = external_tables(external_ip);
+        let group_ids: Vec<MulticastGroupId> = {
+            let mcast = switch.mcast.lock().unwrap();
+            underlay_keys
+                .iter()
+                .map(|key| mcast.groups[key].external_group_id())
+                .collect()
+        };
+        ExternalTableState {
+            sources: source_filter_prefixes(switch, external_ip),
+            route: route_action(switch, external_ip),
+            nat: forwarding_table_snapshot(switch, nat_table),
+            bitmaps: group_ids
+                .into_iter()
+                .map(|group_id| bitmap_entry(switch, group_id))
+                .collect(),
+        }
+    }
+
+    type FailedFilterUpdate = (
+        Switch,
+        [GroupKey; 2],
+        ExternalTableState,
+        (u32, u64, u64, u64),
+        DpdError,
+    );
+
+    fn fail_filter_update(
+        external_ip: IpAddr,
+        init_sources: &serde_json::Value,
+        requested_sources: &[SourceEntry],
+        retarget: bool,
+        vlan_id: u16,
+        faults: &[(TableType, TableOp, CallRange)],
+    ) -> FailedFilterUpdate {
+        fail_filter_update_at_capacity(
+            external_ip,
+            init_sources,
+            requested_sources,
+            retarget,
+            vlan_id,
+            faults,
+            None,
+        )
+    }
+
+    fn fail_filter_update_at_capacity(
+        external_ip: IpAddr,
+        init_sources: &serde_json::Value,
+        requested_sources: &[SourceEntry],
+        retarget: bool,
+        vlan_id: u16,
+        faults: &[(TableType, TableOp, CallRange)],
+        free_slots: Option<(TableType, u32)>,
+    ) -> FailedFilterUpdate {
+        let (switch, _logs) = chaos_switch(Config::default());
+        let (underlay_ip, underlay_key) = install_underlay_group(&switch);
+        let (target_ip, target_key) =
+            install_underlay_group_at(&switch, "ff04::124".parse().unwrap());
+        let underlay_keys = [underlay_key, target_key];
+        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let tag = "external-filter-update-test";
+        add_group_external(
+            &switch,
+            external_entry(
+                external_ip,
+                tag,
+                nat_target,
+                Some(10),
+                init_sources.clone(),
+            ),
+        )
+        .unwrap();
+
+        let before_tables =
+            external_table_state(&switch, external_ip, &underlay_keys);
+        let (_, source_table, _) = external_tables(external_ip);
+        let before_source_usage = table_usage(&switch, source_table);
+
+        if let Some((table_type, free)) = free_slots {
+            let mut table = switch.table_get(table_type).unwrap();
+            table.usage.size = table.usage.occupancy + free;
+        }
+        for &(table, op, range) in faults {
+            switch.asic_hdl.inject_table_faults(table, op, range);
+        }
+        let internal_ip = if retarget { target_ip } else { underlay_ip };
+        let err = modify_group_external(
+            &switch,
+            ExternalMulticastIp::new(external_ip).unwrap(),
+            tag,
+            MulticastGroupUpdateExternalEntry {
+                internal_forwarding: ExternalInternalForwarding {
+                    nat_target: NatTarget {
+                        internal_ip: internal_ip.into(),
+                        ..nat_target
+                    }
+                    .try_into()
+                    .unwrap(),
+                },
+                external_forwarding: ExternalForwarding {
+                    vlan_id: Some(vlan_id),
+                },
+                sources: Some(requested_sources.to_vec()),
+            },
+        )
+        .unwrap_err();
+        (switch, underlay_keys, before_tables, before_source_usage, err)
+    }
+
+    fn exact_sources_json(source_ips: &[IpAddr]) -> serde_json::Value {
+        source_ips
+            .iter()
+            .map(|ip| serde_json::json!({ "type": "exact", "value": ip }))
+            .collect()
+    }
+
+    fn exact_source_entries(source_ips: &[IpAddr]) -> Vec<SourceEntry> {
+        source_ips
+            .iter()
+            .map(|ip| SourceEntry::Exact(ExactSource::new(*ip).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn test_external_filter_rollback_restores_tables() {
+        for (group_ip, source_ips) in [
+            ("224.1.2.3", ["192.0.2.1", "192.0.2.2", "192.0.2.3"]),
+            ("ff0e::1", ["2001:db8::1", "2001:db8::2", "2001:db8::3"]),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, nat_table) = external_tables(external_ip);
+            let [first, second, third]: [IpAddr; 3] =
+                source_ips.map(|ip| ip.parse().unwrap());
+            let nat_fault =
+                (nat_table, TableOp::EntryUpdate, CallRange::nth(1));
+            let source_only = [(false, 10)];
+            let forwarding_cases = [(false, 10), (false, 20), (true, 10)];
+            let filter_changes = [
+                (
+                    "narrowing",
+                    serde_json::Value::Null,
+                    exact_source_entries(&[first]),
+                    nat_fault,
+                    &source_only[..],
+                ),
+                (
+                    "widening",
+                    exact_sources_json(&[first, second]),
+                    vec![SourceEntry::Any],
+                    (source_table, TableOp::EntryDel, CallRange::nth(1)),
+                    &forwarding_cases[..],
+                ),
+                (
+                    "exact",
+                    exact_sources_json(&[first, second]),
+                    exact_source_entries(&[second, third]),
+                    nat_fault,
+                    &forwarding_cases[..],
+                ),
+            ];
+
+            for (change, init_sources, requested_sources, fault, cases) in
+                &filter_changes
+            {
+                for &(retarget, vlan_id) in *cases {
+                    let context = format!(
+                        "{external_ip} {change}: retarget={retarget} \
+                         vlan={vlan_id}"
+                    );
+                    let (switch, underlay_keys, before_tables, _, err) =
+                        fail_filter_update(
+                            external_ip,
+                            init_sources,
+                            requested_sources,
+                            retarget,
+                            vlan_id,
+                            &[*fault],
+                        );
+                    assert!(
+                        matches!(
+                            err,
+                            DpdError::Switch(AsicError::Synthetic(_))
+                        ),
+                        "{context}: {err:?}"
+                    );
+                    let after_rollback_tables = external_table_state(
+                        &switch,
+                        external_ip,
+                        &underlay_keys,
+                    );
+                    assert_eq!(
+                        after_rollback_tables, before_tables,
+                        "{context}"
+                    );
+                    assert!(
+                        switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_external_filter_update_at_capacity_rolls_back() {
+        for (group_ip, source_ips) in [
+            ("224.1.2.3", ["192.0.2.1", "192.0.2.2"]),
+            ("ff0e::1", ["2001:db8::1", "2001:db8::2"]),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
+            let [first, second]: [IpAddr; 2] =
+                source_ips.map(|ip| ip.parse().unwrap());
+            let filter_changes = [
+                (
+                    "narrowing",
+                    serde_json::Value::Null,
+                    exact_source_entries(&[first, second]),
+                    (source_table, 1),
+                    (1, 1),
+                ),
+                (
+                    "widening",
+                    exact_sources_json(&[first, second]),
+                    vec![SourceEntry::Any],
+                    (wildcard_table, 0),
+                    (0, 0),
+                ),
+            ];
+
+            for (
+                change,
+                init_sources,
+                requested_sources,
+                free_slots,
+                (expected_inserts, expected_deletes),
+            ) in &filter_changes
+            {
+                for (retarget, vlan_id) in
+                    [(false, 10), (false, 20), (true, 10)]
+                {
+                    let context = format!(
+                        "{external_ip} {change}: retarget={retarget} \
+                         vlan={vlan_id}"
+                    );
+                    let (
+                        switch,
+                        underlay_keys,
+                        before_tables,
+                        before_usage,
+                        err,
+                    ) = fail_filter_update_at_capacity(
+                        external_ip,
+                        init_sources,
+                        requested_sources,
+                        retarget,
+                        vlan_id,
+                        &[],
+                        Some(*free_slots),
+                    );
+                    assert!(
+                        matches!(err, DpdError::TableFull(_)),
+                        "{context}: {err:?}"
+                    );
+                    assert_eq!(
+                        external_table_state(
+                            &switch,
+                            external_ip,
+                            &underlay_keys
+                        ),
+                        before_tables,
+                        "{context}"
+                    );
+                    let (occupancy, inserts, deletes, _) = before_usage;
+                    let (after_occupancy, after_inserts, after_deletes, _) =
+                        table_usage(&switch, source_table);
+                    assert_eq!(
+                        (after_occupancy, after_inserts, after_deletes),
+                        (
+                            occupancy,
+                            inserts + expected_inserts,
+                            deletes + expected_deletes
+                        ),
+                        "{context}"
+                    );
+                    let (full_table, _) = *free_slots;
+                    assert_eq!(
+                        switch.table_get(full_table).unwrap().usage.exhaustion,
+                        1,
+                        "{context}"
+                    );
+                    assert!(
+                        switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_external_rollback_restricts_sources_until_repair() {
+        for (group_ip, source_ips, prefix_len, wildcard) in [
+            (
+                "224.1.2.3",
+                ["192.0.2.1", "192.0.2.2", "192.0.2.3"],
+                32,
+                "0.0.0.0/0",
+            ),
+            (
+                "ff0e::1",
+                ["2001:db8::1", "2001:db8::2", "2001:db8::3"],
+                128,
+                "::/0",
+            ),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
+            let [first, second, third]: [IpAddr; 3] =
+                source_ips.map(|ip| ip.parse().unwrap());
+            let prefixes = |source_ips: &[IpAddr]| -> BTreeSet<String> {
+                source_ips
+                    .iter()
+                    .map(|ip| format!("{ip}/{prefix_len}"))
+                    .collect()
+            };
+            let old_target = Some("ff04::123".to_string());
+            let new_target = Some("ff04::124".to_string());
+            let filter_changes = [
+                (
+                    "narrowing",
+                    serde_json::Value::Null,
+                    exact_source_entries(&[first]),
+                    prefixes(&[first]),
+                    vec![(
+                        TableType::McastEgressDecapPorts,
+                        TableOp::EntryUpdate,
+                        CallRange::starting_at(2),
+                    )],
+                    &new_target,
+                ),
+                (
+                    "widening",
+                    exact_sources_json(&[first, second]),
+                    vec![SourceEntry::Any],
+                    BTreeSet::from([wildcard.to_string()]),
+                    vec![
+                        (source_table, TableOp::EntryDel, CallRange::nth(1)),
+                        (
+                            wildcard_table,
+                            TableOp::EntryDel,
+                            CallRange::starting_at(1),
+                        ),
+                    ],
+                    &new_target,
+                ),
+                (
+                    "exact",
+                    exact_sources_json(&[first, second]),
+                    exact_source_entries(&[second, third]),
+                    prefixes(&[second, third]),
+                    vec![(
+                        source_table,
+                        TableOp::EntryAdd,
+                        CallRange::starting_at(1),
+                    )],
+                    &old_target,
+                ),
+            ];
+
+            for (
+                change,
+                init_sources,
+                requested_sources,
+                requested_prefixes,
+                faults,
+                expected_target,
+            ) in &filter_changes
+            {
+                let context = format!("{external_ip} {change}");
+                let (switch, underlay_keys, before_tables, _, err) =
+                    fail_filter_update(
+                        external_ip,
+                        init_sources,
+                        requested_sources,
+                        true,
+                        10,
+                        faults,
+                    );
+                assert!(
+                    matches!(err, DpdError::Unwind { .. }),
+                    "{context}: {err:?}"
+                );
+                assert!(
+                    switch
+                        .mcast
+                        .lock()
+                        .unwrap()
+                        .pending_repairs
+                        .contains_key(&external_ip),
+                    "{context}"
+                );
+
+                let after_rollback_target =
+                    nat_target_addr(&switch, external_ip);
+                assert_eq!(
+                    &after_rollback_target, *expected_target,
+                    "{context}"
+                );
+                let allowed_sources = if after_rollback_target == old_target {
+                    &before_tables.sources
+                } else {
+                    requested_prefixes
+                };
+                let after_rollback_sources =
+                    source_filter_prefixes(&switch, external_ip);
+                assert!(
+                    after_rollback_sources.iter().all(|prefix| {
+                        allowed_sources.contains(prefix)
+                            || allowed_sources.contains(wildcard)
+                    }),
+                    "{context}: installed sources {after_rollback_sources:?}, \
+                     allowed sources {allowed_sources:?} for NAT target \
+                     {after_rollback_target:?}"
+                );
+
+                for &(table, op, _) in faults {
+                    switch.asic_hdl.clear_table_faults(table, op);
+                }
+                get_range(&switch, None, 10, None).unwrap();
+                let after_repair_tables =
+                    external_table_state(&switch, external_ip, &underlay_keys);
+                assert_eq!(after_repair_tables, before_tables, "{context}");
+                assert!(
+                    switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_widening_repair_restores_exact_first() {
+        for (group_ip, source_ips, prefix_len, wildcard) in [
+            ("224.1.2.3", ["192.0.2.1", "192.0.2.2"], 32, "0.0.0.0/0"),
+            ("ff0e::1", ["2001:db8::1", "2001:db8::2"], 128, "::/0"),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let wildcard_table = any_source_table(external_ip);
+            let [first, second]: [IpAddr; 2] =
+                source_ips.map(|ip| ip.parse().unwrap());
+            let exact_prefixes: BTreeSet<String> = [first, second]
+                .iter()
+                .map(|ip| format!("{ip}/{prefix_len}"))
+                .collect();
+            let faults = [
+                (source_table, TableOp::EntryDel, CallRange::nth(2)),
+                (source_table, TableOp::EntryAdd, CallRange::starting_at(1)),
+            ];
+
+            let (switch, underlay_keys, before_tables, _, err) =
+                fail_filter_update(
+                    external_ip,
+                    &exact_sources_json(&[first, second]),
+                    &[SourceEntry::Any],
+                    true,
+                    20,
+                    &faults,
+                );
+            assert!(
+                matches!(err, DpdError::Unwind { .. }),
+                "{external_ip}: {err:?}"
+            );
+            {
+                let mcast = switch.mcast.lock().unwrap();
+                let repair = &mcast.pending_repairs[&external_ip];
+                assert!(
+                    repair.sources_to_clear.contains(&IpSrc::Any),
+                    "{external_ip}"
+                );
+            }
+            let after_rollback_sources =
+                source_filter_prefixes(&switch, external_ip);
+            assert!(
+                after_rollback_sources.contains(wildcard),
+                "{external_ip}: {after_rollback_sources:?}"
+            );
+            assert_eq!(
+                after_rollback_sources
+                    .iter()
+                    .filter(|prefix| exact_prefixes.contains(*prefix))
+                    .count(),
+                1,
+                "{external_ip}: {after_rollback_sources:?}"
+            );
+            assert_eq!(
+                after_rollback_sources.len(),
+                2,
+                "{external_ip}: {after_rollback_sources:?}"
+            );
+
+            for &(table, op, _) in &faults {
+                switch.asic_hdl.clear_table_faults(table, op);
+            }
+            switch.asic_hdl.inject_table_faults(
+                wildcard_table,
+                TableOp::EntryDel,
+                CallRange::starting_at(1),
+            );
+            let res = get_group(&switch, external_ip);
+            assert!(
+                matches!(res, Err(DpdError::McastRepairPending(_))),
+                "{external_ip}: {res:?}"
+            );
+            let after_failed_repair_sources =
+                source_filter_prefixes(&switch, external_ip);
+            let mut expected_sources = exact_prefixes.clone();
+            expected_sources.insert(wildcard.to_string());
+            assert_eq!(
+                after_failed_repair_sources, expected_sources,
+                "{external_ip}"
+            );
+            assert!(
+                switch.mcast.lock().unwrap().pending_repairs[&external_ip]
+                    .sources_to_clear
+                    .contains(&IpSrc::Any),
+                "{external_ip}"
+            );
+
+            switch
+                .asic_hdl
+                .clear_table_faults(wildcard_table, TableOp::EntryDel);
+            get_range(&switch, None, 10, None).unwrap();
+            let after_repair_tables =
+                external_table_state(&switch, external_ip, &underlay_keys);
+            assert_eq!(after_repair_tables, before_tables, "{external_ip}");
+            assert_eq!(after_repair_tables.sources, exact_prefixes);
+            assert!(
+                switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                "{external_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vlan_only_rollback_blocks_underlay_updates() {
+        for (group_ip, source_ips, prefix_len) in [
+            ("224.1.2.3", ["192.0.2.1", "192.0.2.2", "192.0.2.3"], 32),
+            ("ff0e::1", ["2001:db8::1", "2001:db8::2", "2001:db8::3"], 128),
+        ] {
+            let external_ip: IpAddr = group_ip.parse().unwrap();
+            let (_, source_table, _) = external_tables(external_ip);
+            let [first, second, third]: [IpAddr; 3] =
+                source_ips.map(|ip| ip.parse().unwrap());
+            let (switch, underlay_keys, before_tables, _, err) =
+                fail_filter_update(
+                    external_ip,
+                    &exact_sources_json(&[first]),
+                    &exact_source_entries(&[first, second, third]),
+                    false,
+                    20,
+                    &[
+                        (source_table, TableOp::EntryAdd, CallRange::nth(2)),
+                        (
+                            source_table,
+                            TableOp::EntryDel,
+                            CallRange::starting_at(1),
+                        ),
+                    ],
+                );
+            assert!(
+                matches!(err, DpdError::Unwind { .. }),
+                "{external_ip}: {err:?}"
+            );
+            {
+                let mcast = switch.mcast.lock().unwrap();
+                let repair = &mcast.pending_repairs[&external_ip];
+                assert_eq!(repair.nat_repair_target, None, "{external_ip}");
+            }
+            switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryAdd);
+
+            let underlay_members =
+                |switch: &Switch| -> Vec<MulticastGroupMember> {
+                    switch.mcast.lock().unwrap().groups[&underlay_keys[0]]
+                        .members()
+                        .cloned()
+                        .collect()
+                };
+            let stored_members = underlay_members(&switch);
+            let pending_tables =
+                external_table_state(&switch, external_ip, &underlay_keys);
+            let pending_sources: BTreeSet<String> = [first, second]
+                .iter()
+                .map(|ip| format!("{ip}/{prefix_len}"))
+                .collect();
+            assert_eq!(
+                pending_tables.sources, pending_sources,
+                "{external_ip}"
+            );
+            assert_eq!(pending_tables.nat, before_tables.nat, "{external_ip}");
+            let route_vlan = pending_tables
+                .route
+                .as_ref()
+                .and_then(|(_, vlan_id)| vlan_id.as_deref())
+                .map(|vlan_id| vlan_id.parse::<u16>().unwrap());
+            assert_eq!(route_vlan, Some(20), "{external_ip}");
+            let bitmap_vlan =
+                pending_tables.bitmaps[0].as_ref().map(|(_, vlan_id)| *vlan_id);
+            assert_eq!(bitmap_vlan, Some(Some(20)), "{external_ip}");
+
+            for requested_members in [stored_members.clone(), Vec::new()] {
+                let context = format!(
+                    "{external_ip}: members={}",
+                    requested_members.len()
+                );
+                let res = modify_group_underlay(
+                    &switch,
+                    "ff04::123".parse().unwrap(),
+                    "underlay-rollback-test",
+                    MulticastGroupUpdateUnderlayEntry {
+                        members: requested_members,
+                    },
+                );
+                assert!(
+                    matches!(res, Err(DpdError::McastRepairPending(_))),
+                    "{context}: {res:?}"
+                );
+                let tables =
+                    external_table_state(&switch, external_ip, &underlay_keys);
+                assert_eq!(tables, pending_tables, "{context}");
+                assert!(
+                    switch
+                        .mcast
+                        .lock()
+                        .unwrap()
+                        .pending_repairs
+                        .contains_key(&external_ip),
+                    "{context}"
+                );
+                assert_eq!(
+                    underlay_members(&switch),
+                    stored_members,
+                    "{context}"
+                );
+            }
+
+            switch.asic_hdl.clear_table_faults(source_table, TableOp::EntryDel);
+            modify_group_underlay(
+                &switch,
+                "ff04::123".parse().unwrap(),
+                "underlay-rollback-test",
+                MulticastGroupUpdateUnderlayEntry { members: stored_members },
+            )
+            .unwrap();
+            assert_eq!(
+                external_table_state(&switch, external_ip, &underlay_keys),
+                before_tables,
+                "{external_ip}"
+            );
+            assert!(
+                switch.mcast.lock().unwrap().pending_repairs.is_empty(),
+                "{external_ip}"
+            );
         }
     }
 
@@ -2984,7 +3717,7 @@ mod chaos_tests {
                         TableOp::EntryUpdate,
                         CallRange::starting_at(2),
                     );
-                    (vec![SourceEntry::Any], BTreeSet::new())
+                    (vec![SourceEntry::Any], original_sources.clone())
                 } else {
                     switch.asic_hdl.inject_table_faults(
                         source_table,
@@ -3063,8 +3796,14 @@ mod chaos_tests {
                     nat_target_addr(&switch, external_ip),
                     attempted_target,
                 );
-                assert!(
-                    source_filter_prefixes(&switch, external_ip).is_empty()
+                let retained_sources = if fail_old_bitmap {
+                    original_sources.clone()
+                } else {
+                    BTreeSet::new()
+                };
+                assert_eq!(
+                    source_filter_prefixes(&switch, external_ip),
+                    retained_sources,
                 );
 
                 get_group(&switch, external_ip).unwrap();
