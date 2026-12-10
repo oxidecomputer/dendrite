@@ -14,7 +14,11 @@ use clap::{Subcommand, ValueEnum};
 use colored::*;
 use tabwriter::TabWriter;
 
+use dpd_client::Aux1Monitor;
+use dpd_client::Aux2Monitor;
+use dpd_client::Aux3Monitor;
 use dpd_client::Client;
+use dpd_client::ReceiverPower;
 use dpd_client::types::{
     self, CmisDatapath, CmisLaneStatus, PortId, Sff8636Datapath,
     SffComplianceCode,
@@ -581,13 +585,12 @@ async fn transceivers_cmd(
             // Print the receiver power, including how it's measured, if
             // supported.
             if let Some(rx_pow) = &monitors.receiver_power {
-                let name =
-                    if matches!(rx_pow[0], types::ReceiverPower::Average(_)) {
-                        "Avg Rx power (mW)"
-                    } else {
-                        "P-P Rx power (mW)"
-                    };
-                let values = rx_pow.iter().map(types::ReceiverPower::value);
+                let name = if matches!(rx_pow[0], ReceiverPower::Average(_)) {
+                    "Avg Rx power (mW)"
+                } else {
+                    "P-P Rx power (mW)"
+                };
+                let values = rx_pow.iter().map(ReceiverPower::value);
                 println!("{:>WIDTH$}: [{:0.4}]", name, Joined(values, ","));
             } else {
                 println!("{:>WIDTH$}: {UNSUPPORTED}", "Rx power (mW)");
@@ -618,10 +621,10 @@ async fn transceivers_cmd(
             let aux_monitors = monitors.aux_monitors.as_ref();
             if let Some(Some(aux1)) = aux_monitors.map(|aux| &aux.aux1) {
                 let (name, value) = match aux1 {
-                    types::Aux1Monitor::TecCurrent(c) => {
+                    Aux1Monitor::TecCurrent(c) => {
                         ("Aux 1, TEC current (mA)", format!("{c}"))
                     }
-                    types::Aux1Monitor::Custom(c) => (
+                    Aux1Monitor::Custom(c) => (
                         "Aux 1, Custom",
                         format!("[{:#04x},{:#04x}]", c[0], c[1]),
                     ),
@@ -633,10 +636,10 @@ async fn transceivers_cmd(
 
             if let Some(Some(aux2)) = aux_monitors.map(|aux| &aux.aux2) {
                 let (name, value) = match aux2 {
-                    types::Aux2Monitor::TecCurrent(c) => {
+                    Aux2Monitor::TecCurrent(c) => {
                         ("Aux 2, TEC current (mA)", format!("{c}"))
                     }
-                    types::Aux2Monitor::LaserTemperature(t) => {
+                    Aux2Monitor::LaserTemperature(t) => {
                         ("Aux 2, Laser temp (C)", format!("{t}"))
                     }
                 };
@@ -647,10 +650,10 @@ async fn transceivers_cmd(
 
             if let Some(Some(aux3)) = aux_monitors.map(|aux| &aux.aux3) {
                 let (name, value) = match aux3 {
-                    types::Aux3Monitor::LaserTemperature(t) => {
+                    Aux3Monitor::LaserTemperature(t) => {
                         ("Aux 3, Laser temp (C)", format!("{t}"))
                     }
-                    types::Aux3Monitor::AdditionalSupplyVoltage(v) => {
+                    Aux3Monitor::AdditionalSupplyVoltage(v) => {
                         ("Aux 3, Supply voltage 2 (V)", format!("{v}"))
                     }
                 };

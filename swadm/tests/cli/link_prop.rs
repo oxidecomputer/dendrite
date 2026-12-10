@@ -32,7 +32,7 @@ fn ls_parseable() -> anyhow::Result<()> {
     }
 
     cmd::swadm("link ls -p -o path,media,prbs,speed,fec,autoneg,enabled,mac")?
-        .retain_lines(&among!["int", "rear"]?)
+        .retain_lines(&among!["int0", "rear"]?)
         .try_expectorate("link_prop_ls_parseable.txt")
 }
 

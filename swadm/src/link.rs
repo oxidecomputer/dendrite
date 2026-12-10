@@ -22,10 +22,11 @@ use tabwriter::TabWriter;
 use common::counters::RMonCounters;
 use common::network::MacAddr;
 use common::ports::PortFec;
-use common::ports::PortMedia;
 use common::ports::PortPrbsMode;
 use common::ports::PortSpeed;
 use dpd_client::Client;
+use dpd_client::LinkState;
+use dpd_client::PortMedia;
 use dpd_client::types;
 
 use crate::IpFamily;
@@ -1432,23 +1433,43 @@ fn print_link_fields() {
     }
 }
 
+/// String representation of PRBS in swadm's canonical format.
+fn fmt_prbs(prbs: PortPrbsMode) -> &'static str {
+    match prbs {
+        PortPrbsMode::Mission => "mission",
+        PortPrbsMode::Mode9 => "mode9",
+        PortPrbsMode::Mode13 => "mode13",
+        PortPrbsMode::Mode15 => "mode15",
+        PortPrbsMode::Mode31 => "mode31",
+    }
+}
+
 // String format a single field of a link.
 fn display_link_field(link: &types::Link, field: &LinkField) -> String {
+    // Backward-compatible formatting to avoid breaking scripts.
+    let media = match link.media {
+        PortMedia::None => "none",
+        PortMedia::Copper => "copper",
+        PortMedia::Optical => "optical",
+        PortMedia::CPU => "cpu",
+        PortMedia::Unknown => "unknown",
+    };
+
     match field {
         LinkField::PortId => link.port_id.to_string(),
         LinkField::LinkId => link.link_id.to_string(),
         LinkField::LinkPath => link.to_string(),
         LinkField::Connector => link.tofino_connector.to_string(),
         LinkField::AsicId => link.asic_id.to_string(),
-        LinkField::Media => link.media.to_string(),
+        LinkField::Media => media.to_string(),
         LinkField::Enabled => link.enabled.to_string(),
         LinkField::Kr => link.kr.to_string(),
         LinkField::Autoneg => link.autoneg.to_string(),
-        LinkField::Prbs => link.prbs.to_string(),
+        LinkField::Prbs => self::fmt_prbs(link.prbs).to_string(),
         LinkField::LinkState => link.link_state.to_string(),
-        LinkField::Speed => PortSpeed::from(link.speed).to_string(),
+        LinkField::Speed => link.speed.to_string(),
         LinkField::Fec => match link.fec {
-            Some(fec) => PortFec::from(fec).to_string(),
+            Some(fec) => fec.to_string(),
             None => "Unspecified".to_string(),
         },
         LinkField::Mac => link.address.to_string(),
@@ -1505,12 +1526,12 @@ fn print_link_verbose(
             field,
             match field {
                 LinkField::LinkState => match link.link_state {
-                    types::LinkState::Up => "Up".to_string(),
-                    types::LinkState::Down => "Down".to_string(),
-                    types::LinkState::ConfigError(ref detail) =>
+                    LinkState::Up => "Up".to_string(),
+                    LinkState::Down => "Down".to_string(),
+                    LinkState::ConfigError(ref detail) =>
                         format!("ConfigError({detail})"),
-                    types::LinkState::Faulted(_) => "Faulted".to_string(),
-                    types::LinkState::Unknown => "Unknown".to_string(),
+                    LinkState::Faulted(_) => "Faulted".to_string(),
+                    LinkState::Unknown => "Unknown".to_string(),
                 },
                 _ => display_link_field(&link, field),
             }
@@ -1659,8 +1680,8 @@ pub async fn link_cmd(client: &Client, link: Link) -> anyhow::Result<()> {
         }) => {
             let params = types::LinkCreate {
                 lane,
-                speed: speed.into(),
-                fec: fec.map(|f| f.into()),
+                speed,
+                fec,
                 autoneg,
                 kr,
                 tx_eq: None,
@@ -1876,7 +1897,7 @@ pub async fn link_cmd(client: &Client, link: Link) -> anyhow::Result<()> {
                         .await
                         .context("failed to fetch PRBS mode")?
                         .into_inner();
-                    println!("{prbs}");
+                    println!("{}", self::fmt_prbs(prbs));
                 }
                 _ => {
                     // These properties do not have specific endpoints, so we
@@ -1889,16 +1910,16 @@ pub async fn link_cmd(client: &Client, link: Link) -> anyhow::Result<()> {
                         .into_inner();
                     match property {
                         LinkProp::Media => {
-                            println!("{}", PortMedia::from(link.media))
+                            println!("{}", link.media)
                         }
                         LinkProp::Speed => {
-                            println!("{}", PortSpeed::from(link.speed))
+                            println!("{}", link.speed)
                         }
                         LinkProp::Fec => {
                             println!(
                                 "{}",
                                 match link.fec {
-                                    Some(fec) => PortFec::from(fec).to_string(),
+                                    Some(fec) => fec.to_string(),
                                     None => "Unspecified".to_string(),
                                 }
                             )
@@ -1988,7 +2009,7 @@ pub async fn link_cmd(client: &Client, link: Link) -> anyhow::Result<()> {
             }
             SetLinkProp::Prbs { prbs } => {
                 client
-                    .link_prbs_set(&link.port_id, &link.link_id, prbs.into())
+                    .link_prbs_set(&link.port_id, &link.link_id, &prbs)
                     .await
                     .context("failed to set KR mode")?;
             }
@@ -2171,10 +2192,10 @@ pub async fn link_cmd(client: &Client, link: Link) -> anyhow::Result<()> {
                     params: types::LinkCreate {
                         allow_ddm_traffic,
                         autoneg,
-                        fec: fec.map(|f| f.into()),
+                        fec,
                         kr,
                         lane,
-                        speed: speed.into(),
+                        speed,
                         tx_eq: txeq,
                     },
                 },
