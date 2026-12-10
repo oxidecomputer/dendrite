@@ -1,3 +1,2 @@
-Port/Link  rear0/0
 State      Up
 Speed      100G

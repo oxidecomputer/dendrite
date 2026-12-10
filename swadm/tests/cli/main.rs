@@ -5,7 +5,9 @@
 // Copyright 2026 Oxide Computer Company
 
 mod cmd;
+mod common;
 mod counters;
 mod link_apply;
+mod link_prop;
 mod multicast;
 mod tx_eq;
