@@ -31,6 +31,7 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
+    (16, MCAST_DERIVED_INNER_MAC),
     (15, MCAST_EXTERNAL_SCOPE),
     (14, OPENAPI_LINT),
     (13, ALLOW_DDM_TRAFFIC),
@@ -2711,6 +2712,33 @@ pub trait DpdApi {
     ) -> Result<HttpResponseOk<Vec<latest::table::TableCounterEntry>>, HttpError>;
 
     /**
+     * Create an external multicast group.
+     *
+     * The group address can be IPv4 or IPv6. For IPv6, the scope must be
+     * `3` through `f` (including admin-local). The `ff04::/64` subnet is
+     * reserved for underlay groups.
+     *
+     * The group address determines whether the group is any-source (ASM) or
+     * source-specific (SSM). An SSM group requires at least one exact source.
+     *
+     * Configure members on the underlay group referenced by the NAT target.
+     * That group must already exist and can be the target of only one
+     * external group.
+     */
+    #[endpoint {
+        method = POST,
+        path = "/multicast/external-groups",
+        versions = VERSION_MCAST_DERIVED_INNER_MAC..,
+    }]
+    async fn multicast_group_create_external(
+        rqctx: RequestContext<Self::Context>,
+        group: TypedBody<latest::mcast::MulticastGroupCreateExternalEntry>,
+    ) -> Result<
+        HttpResponseCreated<latest::mcast::MulticastGroupExternalResponse>,
+        HttpError,
+    >;
+
+    /**
      * Create an external-only multicast group configuration.
      *
      * External-only groups carry either IPv4 or IPv6 traffic and share their
@@ -2730,15 +2758,21 @@ pub trait DpdApi {
     #[endpoint {
         method = POST,
         path = "/multicast/external-groups",
-        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+        versions =
+            VERSION_MCAST_EXTERNAL_SCOPE..VERSION_MCAST_DERIVED_INNER_MAC,
+        operation_id = "multicast_group_create_external",
     }]
-    async fn multicast_group_create_external(
+    async fn multicast_group_create_external_v15(
         rqctx: RequestContext<Self::Context>,
-        group: TypedBody<latest::mcast::MulticastGroupCreateExternalEntry>,
+        group: TypedBody<v15::mcast::MulticastGroupCreateExternalEntry>,
     ) -> Result<
-        HttpResponseCreated<latest::mcast::MulticastGroupExternalResponse>,
+        HttpResponseCreated<v15::mcast::MulticastGroupExternalResponse>,
         HttpError,
-    >;
+    > {
+        Self::multicast_group_create_external(rqctx, group.map(Into::into))
+            .await
+            .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Create an external-only multicast group configuration.
@@ -2772,7 +2806,7 @@ pub trait DpdApi {
         // group returned a 400, and this path now returns the v15 409.
         // v14 and earlier never reached production racks, which means there
         // was no existing caller for this to break.
-        Self::multicast_group_create_external(rqctx, body)
+        Self::multicast_group_create_external_v15(rqctx, body)
             .await
             .map(|resp| resp.map(Into::into))
     }
@@ -2996,12 +3030,32 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups/{group_ip}",
-        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+        versions = VERSION_MCAST_DERIVED_INNER_MAC..,
     }]
     async fn multicast_group_get(
         rqctx: RequestContext<Self::Context>,
         path: Path<latest::mcast::MulticastGroupIpParam>,
     ) -> Result<HttpResponseOk<latest::mcast::MulticastGroupResponse>, HttpError>;
+
+    /**
+     * Get the multicast group configuration for a given group IP address.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/groups/{group_ip}",
+        versions =
+            VERSION_MCAST_EXTERNAL_SCOPE..VERSION_MCAST_DERIVED_INNER_MAC,
+        operation_id = "multicast_group_get",
+    }]
+    async fn multicast_group_get_v15(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v1::mcast::MulticastGroupIpParam>,
+    ) -> Result<HttpResponseOk<v15::mcast::MulticastGroupResponse>, HttpError>
+    {
+        Self::multicast_group_get(rqctx, path)
+            .await
+            .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Get the multicast group configuration for a given group IP address.
@@ -3017,7 +3071,7 @@ pub trait DpdApi {
         path: Path<v1::mcast::MulticastGroupIpParam>,
     ) -> Result<HttpResponseOk<v14::mcast::MulticastGroupResponse>, HttpError>
     {
-        Self::multicast_group_get(rqctx, path)
+        Self::multicast_group_get_v15(rqctx, path)
             .await
             .map(|resp| resp.map(Into::into))
     }
@@ -3272,6 +3326,33 @@ pub trait DpdApi {
     }
 
     /**
+     * Update an external multicast group's forwarding and source filter.
+     *
+     * The path must contain a valid external multicast address, and the
+     * `tag` query parameter must match the group's tag.
+     *
+     * Omit `sources` or set it to null to keep the current source filter.
+     * Set `external_forwarding.vlan_id` to null to clear the VLAN.
+     *
+     * The NAT target must reference an existing underlay group that no
+     * other external group references.
+     */
+    #[endpoint {
+        method = PUT,
+        path = "/multicast/external-groups/{group_ip}",
+        versions = VERSION_MCAST_DERIVED_INNER_MAC..,
+    }]
+    async fn multicast_group_update_external(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<latest::mcast::MulticastExternalGroupIpParam>,
+        query: Query<latest::mcast::MulticastGroupTagQuery>,
+        group: TypedBody<latest::mcast::MulticastGroupUpdateExternalEntry>,
+    ) -> Result<
+        HttpResponseOk<latest::mcast::MulticastGroupExternalResponse>,
+        HttpError,
+    >;
+
+    /**
      * Update an external-only multicast group configuration for a given group IP address.
      *
      * External-only groups carry IPv4 or IPv6 traffic and share their NAT
@@ -3290,17 +3371,28 @@ pub trait DpdApi {
     #[endpoint {
         method = PUT,
         path = "/multicast/external-groups/{group_ip}",
-        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+        versions =
+            VERSION_MCAST_EXTERNAL_SCOPE..VERSION_MCAST_DERIVED_INNER_MAC,
+        operation_id = "multicast_group_update_external",
     }]
-    async fn multicast_group_update_external(
+    async fn multicast_group_update_external_v15(
         rqctx: RequestContext<Self::Context>,
-        path: Path<latest::mcast::MulticastExternalGroupIpParam>,
-        query: Query<latest::mcast::MulticastGroupTagQuery>,
-        group: TypedBody<latest::mcast::MulticastGroupUpdateExternalEntry>,
+        path: Path<v15::mcast::MulticastExternalGroupIpParam>,
+        query: Query<v15::mcast::MulticastGroupTagQuery>,
+        group: TypedBody<v15::mcast::MulticastGroupUpdateExternalEntry>,
     ) -> Result<
-        HttpResponseOk<latest::mcast::MulticastGroupExternalResponse>,
+        HttpResponseOk<v15::mcast::MulticastGroupExternalResponse>,
         HttpError,
-    >;
+    > {
+        Self::multicast_group_update_external(
+            rqctx,
+            path,
+            query,
+            group.map(Into::into),
+        )
+        .await
+        .map(|resp| resp.map(Into::into))
+    }
 
     /**
      * Update an external-only multicast group configuration for a given group IP address.
@@ -3344,7 +3436,7 @@ pub trait DpdApi {
         // group returned a 400, and this path now returns the v15 409.
         // v14 and earlier never reached production racks, which means there
         // was no existing caller for this to break.
-        Self::multicast_group_update_external(
+        Self::multicast_group_update_external_v15(
             rqctx,
             path,
             query.map(Into::into),
@@ -3462,7 +3554,7 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups",
-        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+        versions = VERSION_MCAST_DERIVED_INNER_MAC..,
     }]
     async fn multicast_groups_list(
         rqctx: RequestContext<Self::Context>,
@@ -3483,6 +3575,33 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/groups",
+        versions =
+            VERSION_MCAST_EXTERNAL_SCOPE..VERSION_MCAST_DERIVED_INNER_MAC,
+        operation_id = "multicast_groups_list",
+    }]
+    async fn multicast_groups_list_v15(
+        rqctx: RequestContext<Self::Context>,
+        query_params: Query<
+            PaginationParams<EmptyScanParams, v1::mcast::MulticastGroupIpParam>,
+        >,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<v15::mcast::MulticastGroupResponse>>,
+        HttpError,
+    > {
+        let HttpResponseOk(page) =
+            Self::multicast_groups_list(rqctx, query_params).await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * List all multicast groups.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/groups",
         versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
         operation_id = "multicast_groups_list",
     }]
@@ -3496,7 +3615,7 @@ pub trait DpdApi {
         HttpError,
     > {
         let HttpResponseOk(page) =
-            Self::multicast_groups_list(rqctx, query_params).await?;
+            Self::multicast_groups_list_v15(rqctx, query_params).await?;
         Ok(HttpResponseOk(ResultsPage {
             items: page.items.into_iter().map(Into::into).collect(),
             next_page: page.next_page,
@@ -3589,7 +3708,7 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/tags/{tag}",
-        versions = VERSION_MCAST_EXTERNAL_SCOPE..,
+        versions = VERSION_MCAST_DERIVED_INNER_MAC..,
     }]
     async fn multicast_groups_list_by_tag(
         rqctx: RequestContext<Self::Context>,
@@ -3615,6 +3734,39 @@ pub trait DpdApi {
     #[endpoint {
         method = GET,
         path = "/multicast/tags/{tag}",
+        versions =
+            VERSION_MCAST_EXTERNAL_SCOPE..VERSION_MCAST_DERIVED_INNER_MAC,
+        operation_id = "multicast_groups_list_by_tag",
+    }]
+    async fn multicast_groups_list_by_tag_v15(
+        rqctx: RequestContext<Self::Context>,
+        path: Path<v15::mcast::MulticastTagPath>,
+        query_params: Query<
+            PaginationParams<EmptyScanParams, v1::mcast::MulticastGroupIpParam>,
+        >,
+    ) -> Result<
+        HttpResponseOk<ResultsPage<v15::mcast::MulticastGroupResponse>>,
+        HttpError,
+    > {
+        let HttpResponseOk(page) =
+            Self::multicast_groups_list_by_tag(rqctx, path, query_params)
+                .await?;
+        Ok(HttpResponseOk(ResultsPage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_page: page.next_page,
+        }))
+    }
+
+    /**
+     * List all multicast groups with a given tag.
+     *
+     * Returns paginated multicast groups matching the specified tag. Tags are
+     * assigned at group creation and are immutable. Use this endpoint to find
+     * all groups associated with a specific client or component.
+     */
+    #[endpoint {
+        method = GET,
+        path = "/multicast/tags/{tag}",
         versions = VERSION_OPENAPI_LINT..VERSION_MCAST_EXTERNAL_SCOPE,
         operation_id = "multicast_groups_list_by_tag",
     }]
@@ -3628,7 +3780,7 @@ pub trait DpdApi {
         HttpResponseOk<ResultsPage<v14::mcast::MulticastGroupResponse>>,
         HttpError,
     > {
-        let HttpResponseOk(page) = Self::multicast_groups_list_by_tag(
+        let HttpResponseOk(page) = Self::multicast_groups_list_by_tag_v15(
             rqctx,
             path.map(Into::into),
             query_params,

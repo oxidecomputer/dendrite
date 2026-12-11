@@ -7,7 +7,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "15.0.0"
+    "version": "16.0.0"
   },
   "paths": {
     "/all-settings": {
@@ -1248,8 +1248,8 @@
     },
     "/multicast/external-groups": {
       "post": {
-        "summary": "Create an external-only multicast group configuration.",
-        "description": "External-only groups carry either IPv4 or IPv6 traffic and share their NAT target's replication groups. Any IPv6 scope from 3 through f can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs specifically to the internal multicast API.\n\nThe group address determines whether the group is any-source (ASM) or source-specific (SSM). An SSM group requires at least one exact source.\n\nThese groups have no member subscribers, as membership lives only on the underlay group mapped to by the required NAT target.\n\nThe NAT target must reference an existing underlay group. The underlay group cannot already be referenced by another external group.",
+        "summary": "Create an external multicast group.",
+        "description": "The group address can be IPv4 or IPv6. For IPv6, the scope must be `3` through `f` (including admin-local). The `ff04::/64` subnet is reserved for underlay groups.\n\nThe group address determines whether the group is any-source (ASM) or source-specific (SSM). An SSM group requires at least one exact source.\n\nConfigure members on the underlay group referenced by the NAT target. That group must already exist and can be the target of only one external group.",
         "operationId": "multicast_group_create_external",
         "requestBody": {
           "content": {
@@ -1283,8 +1283,8 @@
     },
     "/multicast/external-groups/{group_ip}": {
       "put": {
-        "summary": "Update an external-only multicast group configuration for a given group IP address.",
-        "description": "External-only groups carry IPv4 or IPv6 traffic and share their NAT target's replication groups. Any IPv6 scope from 3 through f can be used, including admin-local, except for the reserved underlay subnet of ff04::/64, which belongs to the internal multicast API.\n\nThe path address must be a valid external multicast address.\n\nOmitting `sources` preserves the group's existing source filter.\n\nThe `tag` query parameter must match the group's existing tag. The NAT target must reference an existing underlay group. The underlay group cannot be referenced by another external group.",
+        "summary": "Update an external multicast group's forwarding and source filter.",
+        "description": "The path must contain a valid external multicast address, and the `tag` query parameter must match the group's tag.\n\nOmit `sources` or set it to null to keep the current source filter. Set `external_forwarding.vlan_id` to null to clear the VLAN.\n\nThe NAT target must reference an existing underlay group that no other external group references.",
         "operationId": "multicast_group_update_external",
         "parameters": [
           {
@@ -6500,12 +6500,9 @@
         "format": "ip"
       },
       "ExternalNatTarget": {
-        "description": "NAT target for an external multicast group.\n\nThe MAC must be a multicast MAC and the internal IP must lie within the `ff04::/64` internal underlay block.",
+        "description": "NAT target for an external multicast group.\n\nFor Geneve encapsulation, `internal_ip` is the outer IPv6 destination and must be in `ff04::/64`. The switch derives the inner destination MAC from the external group address.",
         "type": "object",
         "properties": {
-          "inner_mac": {
-            "$ref": "#/components/schemas/MacAddr"
-          },
           "internal_ip": {
             "$ref": "#/components/schemas/UnderlayMulticastIpv6"
           },
@@ -6514,7 +6511,6 @@
           }
         },
         "required": [
-          "inner_mac",
           "internal_ip",
           "vni"
         ]
@@ -8489,7 +8485,7 @@
           },
           "sources": {
             "nullable": true,
-            "description": "Optional source list.\n\nA source list can be absent from ASM group requests. If omitted, empty, or containing an `any` entry, then the group permits every source (i.e., a wildcard).\n\nSSM groups require at least one exact source in the list and reject `any` entries. Sources must match the group's address family.",
+            "description": "Optional source list.\n\nFor ASM, omit the list, pass an empty list, or include `any` to permit any source. Exact entries are validated even when the list includes `any`.\n\nSSM groups require at least one exact source in the list and reject `any` entries. Sources must match the group's address family.",
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/IpSrc"
@@ -8544,7 +8540,7 @@
             ]
           },
           "external_group_id": {
-            "description": "ASIC replication group ID of the external/underlay pair, attributed to both groups.",
+            "description": "ASIC replication group ID for external egress, shared with the underlay group referenced by the NAT target.",
             "type": "integer",
             "format": "uint16",
             "minimum": 0
@@ -8665,7 +8661,7 @@
                 ]
               },
               "external_group_id": {
-                "description": "ASIC replication group ID of the external/underlay pair, attributed to both groups.",
+                "description": "ASIC replication group ID for external egress, shared with the underlay group referenced by the NAT target.",
                 "type": "integer",
                 "format": "uint16",
                 "minimum": 0

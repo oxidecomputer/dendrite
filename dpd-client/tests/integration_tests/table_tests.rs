@@ -13,7 +13,6 @@ use ::common::table::TableType;
 use futures::TryStreamExt;
 use oxnet::Ipv4Net;
 use oxnet::Ipv6Net;
-use oxnet::MulticastMac;
 use reqwest::StatusCode;
 
 use dpd_client::ClientInfo;
@@ -646,8 +645,6 @@ async fn create_external(
                 internal_ip: gen_ipv6_multicast_addr(underlay_idx)
                     .try_into()
                     .unwrap(),
-                inner_mac: MacAddr::from(group_ip.derive_multicast_mac())
-                    .into(),
                 vni: 100.try_into().unwrap(),
             },
         },

@@ -83,27 +83,20 @@ pub mod mcast {
     pub use crate::v14::mcast::MulticastGroupUnderlayResponse;
     pub use crate::v14::mcast::MulticastGroupUpdateUnderlayEntry;
 
-    pub use crate::v15::mcast::AsmMulticastGroupCreate;
     pub use crate::v15::mcast::EmbeddedIpv4;
     pub use crate::v15::mcast::ExactSource;
-    pub use crate::v15::mcast::ExternalInternalForwarding;
     pub use crate::v15::mcast::ExternalInternalForwardingError;
     pub use crate::v15::mcast::ExternalMulticastIp;
     pub use crate::v15::mcast::ExternalMulticastIpError;
     pub use crate::v15::mcast::ExternalMulticastIpFamily;
     pub use crate::v15::mcast::ExternalMulticastIpv4;
     pub use crate::v15::mcast::ExternalMulticastIpv6;
-    pub use crate::v15::mcast::ExternalNatTarget;
     pub use crate::v15::mcast::ExternalNatTargetError;
     pub use crate::v15::mcast::InvalidEmbeddedRp;
     pub use crate::v15::mcast::InvalidMulticastSource;
     pub use crate::v15::mcast::MulticastExternalGroupIpParam;
-    pub use crate::v15::mcast::MulticastGroupCreateExternalEntry;
     pub use crate::v15::mcast::MulticastGroupCreateExternalError;
-    pub use crate::v15::mcast::MulticastGroupExternalResponse;
-    pub use crate::v15::mcast::MulticastGroupResponse;
     pub use crate::v15::mcast::MulticastGroupTagQuery;
-    pub use crate::v15::mcast::MulticastGroupUpdateExternalEntry;
     pub use crate::v15::mcast::MulticastSourceError;
     pub use crate::v15::mcast::MulticastSourceParseError;
     pub use crate::v15::mcast::MulticastTag;
@@ -111,10 +104,18 @@ pub mod mcast {
     pub use crate::v15::mcast::NonEmptyExactSources;
     pub use crate::v15::mcast::SourceEntry;
     pub use crate::v15::mcast::SourceFilter;
-    pub use crate::v15::mcast::SsmMulticastGroupCreate;
     pub use crate::v15::mcast::SsmMulticastIp;
     pub use crate::v15::mcast::UnicastAddrV4;
     pub use crate::v15::mcast::UnicastAddrV6;
+
+    pub use crate::v16::mcast::AsmMulticastGroupCreate;
+    pub use crate::v16::mcast::ExternalInternalForwarding;
+    pub use crate::v16::mcast::ExternalNatTarget;
+    pub use crate::v16::mcast::MulticastGroupCreateExternalEntry;
+    pub use crate::v16::mcast::MulticastGroupExternalResponse;
+    pub use crate::v16::mcast::MulticastGroupResponse;
+    pub use crate::v16::mcast::MulticastGroupUpdateExternalEntry;
+    pub use crate::v16::mcast::SsmMulticastGroupCreate;
 
     pub use crate::impls::mcast::is_ssm_address;
     pub use crate::impls::mcast::validate_external_multicast_ip;
