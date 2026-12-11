@@ -12,11 +12,14 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use slog::{debug, error, warn};
 
+use common::illumos;
+use dpd_client::PortFec;
+use dpd_client::PortSpeed;
+use dpd_client::types;
+
 use crate::Global;
 use crate::oxstats::link;
 use crate::poll_interval;
-use common::illumos;
-use dpd_client::types;
 
 async fn simnet_tfport_get() -> anyhow::Result<Vec<String>> {
     // dladm show-simnet seems to be broken when not in the global zone.
@@ -116,8 +119,8 @@ async fn simnet_process(g: &Global) -> anyhow::Result<()> {
                 // about these parameters, so just pick some
                 let params = types::LinkCreate {
                     lane: None,
-                    speed: types::PortSpeed::Speed100G,
-                    fec: Some(types::PortFec::None),
+                    speed: PortSpeed::Speed100G,
+                    fec: Some(PortFec::None),
                     autoneg: false,
                     kr: false,
                     tx_eq: None,

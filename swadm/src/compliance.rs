@@ -377,8 +377,8 @@ async fn compliance_ports_setup(
     for port_id in switch_ports {
         let params = types::LinkCreate {
             lane: None, // Use default first lane
-            speed: speed.into(),
-            fec: fec.map(|f| f.into()),
+            speed,
+            fec,
             autoneg,
             kr,
             tx_eq: None,

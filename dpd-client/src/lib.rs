@@ -14,6 +14,9 @@ pub use common::{
     MCAST_TAG_MISMATCH_ERROR_CODE, MISSING_NAT_TARGET_ERROR_CODE,
     ROLLBACK_FAILURE_ERROR_CODE,
 };
+
+pub use dpd_types_versions::latest::fault::Fault;
+pub use dpd_types_versions::latest::link::LinkState;
 pub use dpd_types_versions::latest::mcast::{
     EmbeddedIpv4, ExactSource, ExternalMulticastIp, ExternalMulticastIpError,
     IPV4_SSM_SUBNET, IPV6_ADMIN_SCOPED_MULTICAST_PREFIX, IPV6_SSM_SUBNETS,
@@ -26,6 +29,17 @@ pub use dpd_types_versions::latest::mcast::{
     validate_external_multicast_ipv6,
 };
 pub use dpd_types_versions::latest::network::{Vni, VniError, VniParseError};
+pub use dpd_types_versions::latest::port::PortFec;
+pub use dpd_types_versions::latest::port::PortMedia;
+pub use dpd_types_versions::latest::port::PortPrbsMode;
+pub use dpd_types_versions::latest::port::PortSpeed;
+pub use dpd_types_versions::latest::transceivers::Aux1Monitor;
+pub use dpd_types_versions::latest::transceivers::Aux2Monitor;
+pub use dpd_types_versions::latest::transceivers::Aux3Monitor;
+pub use dpd_types_versions::latest::transceivers::AuxMonitors;
+pub use dpd_types_versions::latest::transceivers::Monitors;
+pub use dpd_types_versions::latest::transceivers::ReceiverPower;
+
 use slog::Logger;
 use std::cmp::Ordering;
 use std::fmt;
@@ -69,9 +83,24 @@ progenitor::generate_api!(
     // Replace the generated newtypes for these validated types with the
     // server's own set. Clients can then apply the same checks when
     // constructing or parsing them.
+    //
+    // These are also used for basic type conversions in crates that don't
+    // want the full dpd client.
     replace = {
+        Aux1Monitor = crate::Aux1Monitor,
+        Aux2Monitor = crate::Aux2Monitor,
+        Aux3Monitor = crate::Aux3Monitor,
+        AuxMonitors = crate::AuxMonitors,
         ExternalMulticastIp = crate::ExternalMulticastIp,
+        Fault = crate::Fault,
+        LinkState = crate::LinkState,
+        Monitors = crate::Monitors,
         MulticastTag = crate::MulticastTag,
+        PortFec = crate::PortFec,
+        PortMedia = crate::PortMedia,
+        PortPrbsMode = crate::PortPrbsMode,
+        PortSpeed = crate::PortSpeed,
+        ReceiverPower = crate::ReceiverPower,
         UnderlayMulticastIpv6 = crate::UnderlayMulticastIpv6,
         Vni = crate::Vni,
     },
@@ -117,18 +146,6 @@ impl Client {
     }
 }
 
-impl std::fmt::Display for types::LinkState {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            types::LinkState::Up => write!(f, "Up"),
-            types::LinkState::Down => write!(f, "Down"),
-            types::LinkState::ConfigError(_) => write!(f, "ConfigError"),
-            types::LinkState::Faulted(_) => write!(f, "Faulted"),
-            types::LinkState::Unknown => write!(f, "Unknown"),
-        }
-    }
-}
-
 impl fmt::Display for types::Link {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}/{}", self.port_id, *self.link_id)
@@ -157,109 +174,6 @@ impl Hash for types::LinkId {
         H: Hasher,
     {
         self.0.hash(state);
-    }
-}
-
-impl From<types::PortSpeed> for ports::PortSpeed {
-    fn from(s: types::PortSpeed) -> Self {
-        match s {
-            types::PortSpeed::Speed0G => ports::PortSpeed::Speed0G,
-            types::PortSpeed::Speed1G => ports::PortSpeed::Speed1G,
-            types::PortSpeed::Speed10G => ports::PortSpeed::Speed10G,
-            types::PortSpeed::Speed25G => ports::PortSpeed::Speed25G,
-            types::PortSpeed::Speed40G => ports::PortSpeed::Speed40G,
-            types::PortSpeed::Speed50G => ports::PortSpeed::Speed50G,
-            types::PortSpeed::Speed100G => ports::PortSpeed::Speed100G,
-            types::PortSpeed::Speed200G => ports::PortSpeed::Speed200G,
-            types::PortSpeed::Speed400G => ports::PortSpeed::Speed400G,
-        }
-    }
-}
-
-impl From<ports::PortSpeed> for types::PortSpeed {
-    fn from(s: ports::PortSpeed) -> Self {
-        match s {
-            ports::PortSpeed::Speed0G => types::PortSpeed::Speed0G,
-            ports::PortSpeed::Speed1G => types::PortSpeed::Speed1G,
-            ports::PortSpeed::Speed10G => types::PortSpeed::Speed10G,
-            ports::PortSpeed::Speed25G => types::PortSpeed::Speed25G,
-            ports::PortSpeed::Speed40G => types::PortSpeed::Speed40G,
-            ports::PortSpeed::Speed50G => types::PortSpeed::Speed50G,
-            ports::PortSpeed::Speed100G => types::PortSpeed::Speed100G,
-            ports::PortSpeed::Speed200G => types::PortSpeed::Speed200G,
-            ports::PortSpeed::Speed400G => types::PortSpeed::Speed400G,
-        }
-    }
-}
-
-impl types::PortSpeed {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            types::PortSpeed::Speed0G => "0G",
-            types::PortSpeed::Speed1G => "1G",
-            types::PortSpeed::Speed10G => "10G",
-            types::PortSpeed::Speed25G => "25",
-            types::PortSpeed::Speed40G => "40G",
-            types::PortSpeed::Speed50G => "50G",
-            types::PortSpeed::Speed100G => "100G",
-            types::PortSpeed::Speed200G => "200G",
-            types::PortSpeed::Speed400G => "400G",
-        }
-    }
-}
-impl From<types::PortFec> for ports::PortFec {
-    fn from(f: types::PortFec) -> Self {
-        match f {
-            types::PortFec::None => ports::PortFec::None,
-            types::PortFec::Firecode => ports::PortFec::Firecode,
-            types::PortFec::Rs => ports::PortFec::RS,
-        }
-    }
-}
-
-impl From<ports::PortFec> for types::PortFec {
-    fn from(f: ports::PortFec) -> Self {
-        match f {
-            ports::PortFec::None => types::PortFec::None,
-            ports::PortFec::Firecode => types::PortFec::Firecode,
-            ports::PortFec::RS => types::PortFec::Rs,
-        }
-    }
-}
-
-impl From<types::PortMedia> for ports::PortMedia {
-    fn from(m: types::PortMedia) -> Self {
-        match m {
-            types::PortMedia::Copper => ports::PortMedia::Copper,
-            types::PortMedia::Optical => ports::PortMedia::Optical,
-            types::PortMedia::Cpu => ports::PortMedia::CPU,
-            types::PortMedia::None => ports::PortMedia::None,
-            types::PortMedia::Unknown => ports::PortMedia::Unknown,
-        }
-    }
-}
-
-impl From<types::PortPrbsMode> for ports::PortPrbsMode {
-    fn from(p: types::PortPrbsMode) -> Self {
-        match p {
-            types::PortPrbsMode::Mode31 => ports::PortPrbsMode::Mode31,
-            types::PortPrbsMode::Mode15 => ports::PortPrbsMode::Mode15,
-            types::PortPrbsMode::Mode13 => ports::PortPrbsMode::Mode13,
-            types::PortPrbsMode::Mode9 => ports::PortPrbsMode::Mode9,
-            types::PortPrbsMode::Mission => ports::PortPrbsMode::Mission,
-        }
-    }
-}
-
-impl From<ports::PortPrbsMode> for types::PortPrbsMode {
-    fn from(p: ports::PortPrbsMode) -> Self {
-        match p {
-            ports::PortPrbsMode::Mode31 => types::PortPrbsMode::Mode31,
-            ports::PortPrbsMode::Mode15 => types::PortPrbsMode::Mode15,
-            ports::PortPrbsMode::Mode13 => types::PortPrbsMode::Mode13,
-            ports::PortPrbsMode::Mode9 => types::PortPrbsMode::Mode9,
-            ports::PortPrbsMode::Mission => types::PortPrbsMode::Mission,
-        }
     }
 }
 
@@ -384,17 +298,6 @@ impl TryFrom<types::IpSrc> for SourceEntry {
 /// Return the default port on which the `dpd` API server listens for clients.
 pub const fn default_port() -> u16 {
     ::common::DEFAULT_DPD_PORT
-}
-
-impl types::ReceiverPower {
-    /// Fetch the contained floating point value inside a receiver power
-    /// measurement.
-    pub fn value(&self) -> f64 {
-        match self {
-            types::ReceiverPower::Average(x) => f64::from(*x),
-            types::ReceiverPower::PeakToPeak(x) => f64::from(*x),
-        }
-    }
 }
 
 impl fmt::Display for types::TfportData {

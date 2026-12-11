@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::latest::switch_port::ManagementMode;
 use crate::latest::transceivers::{
-    ElectricalMode, PowerState, QsfpDevice, TransceiverInfo,
+    ElectricalMode, PowerState, QsfpDevice, ReceiverPower, TransceiverInfo,
 };
 
 impl std::fmt::Display for PowerState {
@@ -37,5 +37,14 @@ impl Default for TransceiverInfo {
             electrical_mode: ElectricalMode::Single,
             first_seen: Instant::now(),
         }
+    }
+}
+
+impl ReceiverPower {
+    /// Fetch the contained floating point value inside a receiver power
+    /// measurement.
+    pub fn value(&self) -> f32 {
+        let (ReceiverPower::Average(x) | ReceiverPower::PeakToPeak(x)) = *self;
+        x
     }
 }

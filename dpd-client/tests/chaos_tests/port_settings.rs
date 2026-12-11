@@ -13,10 +13,13 @@ use anyhow::Context;
 use asic::chaos::{AsicConfig, Chaos, TableChaos};
 use asic::table_chaos;
 use common::table::TableType;
+use dpd_client::Client;
+use dpd_client::PortFec;
+use dpd_client::PortSpeed;
+use dpd_client::ROLLBACK_FAILURE_ERROR_CODE;
 use dpd_client::types::{
-    LinkCreate, LinkId, LinkSettings, PortFec, PortId, PortSettings, PortSpeed,
+    LinkCreate, LinkId, LinkSettings, PortId, PortSettings,
 };
-use dpd_client::{Client, ROLLBACK_FAILURE_ERROR_CODE};
 use http::status::StatusCode;
 use pretty_assertions::{Comparison, assert_eq};
 use rand::Rng;

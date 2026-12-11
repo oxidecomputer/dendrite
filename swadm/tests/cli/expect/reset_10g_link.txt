@@ -1,0 +1,2 @@
+State      Up
+Speed      10G
