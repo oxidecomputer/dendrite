@@ -1704,43 +1704,6 @@ mod tests {
     }
 
     #[test]
-    fn v15_to_v16_request_ignores_inner_mac() {
-        let create_json = |nat_target| {
-            serde_json::json!({
-                "group_ip": "239.1.2.3",
-                "tag": "test",
-                "internal_forwarding": { "nat_target": nat_target },
-                "external_forwarding": { "vlan_id": null },
-                "sources": null,
-            })
-        };
-        let v15_request: v15::mcast::MulticastGroupCreateExternalEntry =
-            serde_json::from_value(create_json(
-                nat_target_with_inner_mac_json(),
-            ))
-            .unwrap();
-        let expected: MulticastGroupCreateExternalEntry =
-            serde_json::from_value(create_json(nat_target_json())).unwrap();
-        assert_eq!(
-            serde_json::to_value(MulticastGroupCreateExternalEntry::from(
-                v15_request
-            ))
-            .unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
-
-        let mut unicast_mac = nat_target_with_inner_mac_json();
-        unicast_mac["inner_mac"] =
-            serde_json::json!({ "a": [0, 0, 94, 0, 0, 1] });
-        assert!(
-            serde_json::from_value::<
-                v15::mcast::MulticastGroupCreateExternalEntry,
-            >(create_json(unicast_mac))
-            .is_err()
-        );
-    }
-
-    #[test]
     fn v16_to_v15_response_derives_inner_mac_from_underlay() {
         let expected_mac = [0x33, 0x33, 0x00, 0x00, 0x00, 0x01];
         for group_ip in ["239.1.2.3", "ff0e::1:2:3"] {

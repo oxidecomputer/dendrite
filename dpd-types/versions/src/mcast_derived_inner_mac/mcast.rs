@@ -298,6 +298,9 @@ pub struct MulticastGroupUpdateExternalEntry {
     /// Omit or set to null to preserve the current source filter. An empty
     /// list permits any source for an ASM group and is rejected for an SSM
     /// group.
+    // TODO: `None` here retains the current filter, but `None` in the response
+    // equates to any source. Replace with `Option<SourceFilter>` (`Any` |
+    // `Exact(..)`).
     pub sources: Option<Vec<SourceEntry>>,
 }
 
