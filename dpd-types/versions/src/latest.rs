@@ -6,6 +6,14 @@
 
 //! Re-exports of the latest versions of all published types.
 
+pub mod addr {
+    pub use crate::v16::addr::IpToken;
+    pub use crate::v16::addr::RouterIfaceIpAddr;
+    pub use crate::v16::addr::RouterIfaceIpAddrErr;
+    pub use crate::v16::addr::RouterIfaceIpv4Addr;
+    pub use crate::v16::addr::RouterIfaceIpv6Addr;
+}
+
 pub mod arp {
     pub use crate::v1::arp::ArpEntry;
     pub use crate::v1::arp::ArpToken;
@@ -134,6 +142,11 @@ pub mod mcast {
 pub mod misc {
     pub use crate::v1::misc::BuildInfo;
     pub use crate::v1::misc::TagPath;
+
+    pub use crate::v16::misc::CmdAck;
+    pub use crate::v16::misc::MaybeTagged;
+    pub use crate::v16::misc::OptTag;
+    pub use crate::v16::misc::Tagged;
 }
 
 pub mod nat {
@@ -182,7 +195,6 @@ pub mod port {
     pub use crate::v1::port::PortIdPathParams;
     pub use crate::v1::port::PortIpv4Path;
     pub use crate::v1::port::PortIpv6Path;
-    pub use crate::v1::port::PortSettingsTag;
     pub use crate::v1::port::PortToken;
 
     pub use crate::v1::port::QsfpPort;
@@ -190,12 +202,13 @@ pub mod port {
     pub use crate::v1::port::TxEq;
     pub use crate::v1::port::TxEqSwHw;
 
-    pub use crate::v14::port::LinkSettings;
     pub use crate::v14::port::PortFec;
     pub use crate::v14::port::PortMedia;
     pub use crate::v14::port::PortPrbsMode;
-    pub use crate::v14::port::PortSettings;
     pub use crate::v14::port::PortSpeed;
+
+    pub use crate::v16::port::LinkSettings;
+    pub use crate::v16::port::PortSettings;
 }
 
 pub mod port_map {

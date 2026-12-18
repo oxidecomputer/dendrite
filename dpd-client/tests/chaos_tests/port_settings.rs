@@ -10,12 +10,16 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
+use dpd_client::RouterIfaceIpAddr;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use http::status::StatusCode;
 use pretty_assertions::Comparison;
 use pretty_assertions::assert_eq;
@@ -52,6 +56,7 @@ use super::harness::expect_chaos;
 use super::harness::expect_not_found;
 use super::harness::expect_random_chaos;
 use super::harness::init_harness;
+use super::util::AckCheck;
 use super::util::HttpResponseCheck;
 use super::util::link_list_ipv4;
 use super::util::link_list_ipv6;
@@ -128,7 +133,7 @@ async fn test_port_settings_addr_fail_1() -> anyhow::Result<()> {
     );
 
     let err = client
-        .port_settings_apply(&QSFP0, Some("chaos"), &settings)
+        .port_settings_apply(&QSFP0, "chaos", &settings)
         .await
         .expect_err("Expected error on port settings apply");
 
@@ -157,7 +162,7 @@ async fn test_port_settings_addr_success_1() -> anyhow::Result<()> {
         },
     );
 
-    client.port_settings_apply(&QSFP0, Some("chaos"), &settings).await?;
+    client.port_settings_apply(&QSFP0, "chaos", &settings).await?;
 
     let addrs = link_list_ipv4(&client, "qsfp0", "0").await.unwrap();
 
@@ -183,7 +188,7 @@ async fn test_port_settings_addr_success_multi() -> anyhow::Result<()> {
         },
     );
 
-    client.port_settings_apply(&QSFP0, Some("chaos"), &settings).await?;
+    client.port_settings_apply(&QSFP0, "chaos", &settings).await?;
 
     let addrs = link_list_ipv4(&client, "qsfp0", "0").await.unwrap();
     assert_eq!(addrs.len(), 1);
@@ -206,7 +211,7 @@ async fn test_port_settings_addr_success_multi() -> anyhow::Result<()> {
         },
     );
 
-    client.port_settings_apply(&QSFP0, Some("chaos"), &settings).await?;
+    client.port_settings_apply(&QSFP0, "chaos", &settings).await?;
 
     let addrs = link_list_ipv4(&client, "qsfp0", "0").await.unwrap();
     assert_eq!(addrs.len(), 2);
@@ -229,7 +234,7 @@ async fn test_port_settings_addr_success_multi() -> anyhow::Result<()> {
         },
     );
 
-    client.port_settings_apply(&QSFP0, Some("chaos"), &settings).await?;
+    client.port_settings_apply(&QSFP0, "chaos", &settings).await?;
 
     let addrs = link_list_ipv4(&client, "qsfp0", "0").await.unwrap();
     assert_eq!(addrs.len(), 1);
@@ -239,7 +244,7 @@ async fn test_port_settings_addr_success_multi() -> anyhow::Result<()> {
 
     // Clear all settings
 
-    client.port_settings_clear(&QSFP0, Some("chaos")).await?;
+    client.port_settings_clear(&QSFP0).await?;
 
     // The addresses are all cleared synchronously, but the link deletion is
     // async.  We pause briefly to give it a chance to complete.  The subsequent
@@ -299,53 +304,40 @@ async fn test_port_settings_txn_sweep() -> anyhow::Result<()> {
         let target = random_port_settings();
         print!("current/target: {}", Comparison::new(&current, &target));
 
-        match client.port_settings_apply(&QSFP0, Some("chaos"), &target).await {
-            Ok(mut returned) => {
-                sort_addrs(&mut returned);
-                // Verify that what the server attempted to configure matches
-                // what we asked them to configure.
-                assert_eq!(target, returned.into_inner());
-
-                // While attempting to apply our requested config on the server
-                // side, some operations will be async - as will cleanup after
-                // any errors.  We retry the test operation for a few seconds
-                // waiting for that to happen.
-                retry::retry_op(RETRY_INTERVAL, RETRY_MAX, || async {
-                    match current_port_settings(&client, &QSFP0).await {
-                        Err(e) => Err(retry::ReturnCode::Fatal(e.to_string())),
-                        Ok(new) => {
-                            if new == target {
-                                Ok(())
-                            } else {
-                                Err(retry::ReturnCode::Retry(format!(
-				"desired settings: {target:#?}\ncurrent settings: {new:#?}"
-			    )))
-                            }
-                        }
-                    }
-                })
-                .await
-                .with_context(|| {
-                    format!(
-                        "after {success} applied, {fail} failed, \
-                         {rollback_fail} rollback-failed iterations"
-                    )
-                })?;
-                print!("operation succeeded, settings changed as expected");
-                success += 1;
-            }
-            Err(e) => {
-                if is_rollback_error(&e) {
-                    rollback_fail += 1;
-                    continue;
+        let Err(e) = client.port_settings_apply(&QSFP0, "chaos", &target).await
+        else {
+            // While attempting to apply our requested config on the server
+            // side, some operations will be async - as will cleanup after
+            // any errors.  We retry the test operation for a few seconds
+            // waiting for that to happen.
+            retry::retry_op(RETRY_INTERVAL, RETRY_MAX, || async {
+                let new = current_port_settings(&client, &QSFP0)
+                    .await
+                    .map_err(|e| ReturnCode::Fatal(e.to_string()))?;
+                if new == target {
+                    return Ok(());
                 }
-                expect_random_chaos!(e);
-                let new = current_port_settings(&client, &QSFP0).await?;
-                assert_eq!(new, current);
-                print!("operation failed, settings remained as expected");
-                fail += 1;
-            }
+                Err(retry::ReturnCode::Retry(format!(
+                    "
+desired settings: {target:#?}
+current settings: {new:#?}"
+                )))
+            })
+            .await?;
+            print!("operation succeeded, settings changed as expected");
+            success += 1;
+            continue;
+        };
+
+        if is_rollback_error(&e) {
+            rollback_fail += 1;
+            continue;
         }
+        expect_random_chaos!(e);
+        let new = current_port_settings(&client, &QSFP0).await?;
+        assert_eq!(new, current);
+        print!("operation failed, settings remained as expected");
+        fail += 1;
     }
 
     println!("SUCCESS: {}", success);
@@ -357,10 +349,9 @@ async fn test_port_settings_txn_sweep() -> anyhow::Result<()> {
 
 // This is a transaction sweep test that is more or less the same as the one
 // above, except it runs the loop in parallel. Because of this we cannot
-// meaningfully check current state after modifying. The only thing we can check
-// is that the return value for the updated state is exactly what we asked for.
+// meaningfully check current state after modifying.
 // This test is useful to ensure that a concurrent barrage of transaction
-// requests cannot corrupt each other.
+// requests cannot corrupt link settings.
 #[tokio::test]
 async fn test_port_settings_txn_par_sweep() -> anyhow::Result<()> {
     let config = AsicConfig::uniform_set(TESTING_RADIX, OPERATION_FAILURE_RATE);
@@ -381,33 +372,67 @@ async fn test_port_settings_txn_par_sweep() -> anyhow::Result<()> {
         let j = tokio::spawn(async move {
             let target = random_port_settings();
 
-            match client
-                .port_settings_apply(&QSFP0, Some("chaos"), &target)
-                .await
-            {
-                Ok(mut returned) => {
-                    sort_addrs(&mut returned);
-                    assert_eq!(target, returned.into_inner());
-                    success.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    // TODO return current state on error so we can check
-                    // transaction properties here?
-                    if is_rollback_error(&e) {
-                        rollback_fail.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    //expect_random_chaos!(e);
-                    fail.fetch_add(1, Ordering::Relaxed);
-                }
+            let Err(e) =
+                client.port_settings_apply(&QSFP0, "chaos", &target).await
+            else {
+                success.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+
+            // TODO return current state on error so we can check
+            // transaction properties here?
+            if is_rollback_error(&e) {
+                rollback_fail.fetch_add(1, Ordering::Relaxed);
+                return;
             }
+            fail.fetch_add(1, Ordering::Relaxed);
         });
         joins.push(j);
     }
 
     for j in joins {
-        j.await?;
+        j.await.context("task failed")?;
     }
+
+    // After all that, the link should still behave properly and accept new settings.
+    let target = random_port_settings();
+    retry::retry_op(Duration::ZERO, RETRY_MAX, async || {
+        let Err(e) = client.port_settings_apply(&QSFP0, "chaos", &target).await
+        else {
+            return Ok(());
+        };
+        Err(ReturnCode::Retry(format!(
+            "port_settings_apply failed: {e:?}. Target: {target:?}"
+        )))
+    })
+    .await
+    .context("final port_settings_apply")?;
+
+    retry::retry_op(Duration::ZERO, RETRY_MAX, async || {
+        let mut settings = match client.port_settings_get(&QSFP0, "chaos").await
+        {
+            Err(e) => {
+                return Err(ReturnCode::Retry(format!(
+                    "port_settings_get failed: {e:?}"
+                )));
+            }
+            Ok(s) => s.into_inner(),
+        };
+
+        self::sort_addrs(&mut settings);
+        if settings == target {
+            return Ok(());
+        }
+
+        Err(retry::ReturnCode::Retry(format!(
+            "
+Mismatched settings in final check.
+desired settings: {target:#?}
+current settings: {settings:#?}"
+        )))
+    })
+    .await
+    .context("final_port_settings_get")?;
 
     println!("SUCCESS: {}", success.load(Ordering::Relaxed));
     println!("FAIL: {}", fail.load(Ordering::Relaxed));
@@ -427,9 +452,9 @@ fn is_rollback_error(e: &dpd_client::Error<dpd_client::types::Error>) -> bool {
 async fn current_port_settings(
     client: &Client,
     port: &PortId,
-) -> anyhow::Result<PortSettings> {
+) -> Result<PortSettings, dpd_client::Error<dpd_client::types::Error>> {
     let mut settings =
-        client.port_settings_get(port, Some("chaos")).await?.into_inner();
+        client.port_settings_get(port, "chaos").await?.into_inner();
     sort_addrs(&mut settings);
     Ok(settings)
 }
@@ -467,10 +492,10 @@ fn random_port_settings() -> PortSettings {
 
     let mut addrs = Vec::new();
     for _ in 0..rng.random_range(0..15) {
-        addrs.push(ip_rng.routable_ipv4().to_ip());
+        addrs.push(ip_rng.routable_ipv4().into());
     }
     for _ in 0..rng.random_range(0..15) {
-        addrs.push(ip_rng.routable_ipv6().to_ip());
+        addrs.push(ip_rng.routable_ipv6().into());
     }
     // Because these routes are in a vector in the API we need to sort them for
     // comparison.
@@ -527,7 +552,7 @@ Reconciliation retries:
     for _ in 0..3 {
         retry::retry_op(RETRY_INTERVAL, RETRY_MAX, async || {
             let Err(e) =
-                client.port_settings_apply(&QSFP0, Some(TAG1), &settings).await
+                client.port_settings_apply(&QSFP0, TAG1, &settings).await
             else {
                 return Ok(());
             };
@@ -543,8 +568,7 @@ Reconciliation retries:
         assert!(enabled, "New link should be enabled.");
 
         retry::retry_op(RETRY_INTERVAL, RETRY_MAX, async || {
-            let Err(e) = client.port_settings_clear(&QSFP0, Some(TAG1)).await
-            else {
+            let Err(e) = client.port_settings_clear(&QSFP0).await else {
                 return Ok(());
             };
             clear += 1;
@@ -555,7 +579,7 @@ Reconciliation retries:
         .context("Timeout in port_settings_clear")?;
 
         retry::retry_op(RETRY_INTERVAL, RETRY_MAX, async || {
-            let err = match client.port_settings_get(&QSFP0, Some(TAG1)).await {
+            let err = match client.port_settings_get(&QSFP0, TAG1).await {
                 Ok(s) if s.links.is_empty() => return Ok(()),
                 Ok(s) => Err(ReturnCode::Retry(format!(
                     "Link settings should be empty. Found {s:?}"
@@ -595,11 +619,7 @@ async fn settings_apply_respects_tags() -> anyhow::Result<()> {
     tag2.verify_addrs_exist(Verify::NonExhaustive).await?;
 
     client
-        .port_settings_apply(
-            &QSFP0,
-            Some(TAG2),
-            &TestAddrs::empty_settings(link_id),
-        )
+        .port_settings_apply(&QSFP0, TAG2, &TestAddrs::empty_settings(link_id))
         .await?;
 
     tag1.verify_addrs_exist(Verify::Exhaustive).await?;
@@ -692,11 +712,11 @@ impl AddrCheck {
         rng: &mut IpRng,
     ) -> anyhow::Result<bool> {
         if rand::rng().random_bool(0.75) {
-            addrs.v4_entry.addr = rng.routable_ipv4();
+            addrs.v4_entry.addr = rng.routable_ipv4().inner();
         }
 
         if rand::rng().random_bool(0.75) {
-            addrs.v6_entry.addr = rng.routable_ipv6();
+            addrs.v6_entry.addr = rng.routable_ipv6().inner();
         }
 
         match addrs.apply_addrs().await {
@@ -729,10 +749,7 @@ impl AddrCheck {
                 let link_is_empty = addrs
                     .cxt
                     .client
-                    .port_settings_get(
-                        &addrs.cxt.port_id,
-                        Some(&addrs.v4_entry.tag),
-                    )
+                    .port_settings_get(&addrs.cxt.port_id, &addrs.v4_entry.tag)
                     .await?
                     .into_inner()
                     .links
@@ -777,8 +794,43 @@ async fn address_cmds_respect_tags() -> anyhow::Result<()> {
     ])
     .await?;
 
-    client.link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr).await?;
-    client.link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr).await?;
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG2))
+        .await
+        .expect_err("this v4 entry doesn't exist under tag2")
+        .expect_status(StatusCode::NOT_FOUND);
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr, Some(TAG2))
+        .await
+        .expect_err("this v6 entry doesn't exist under tag2")
+        .expect_status(StatusCode::NOT_FOUND);
+
+    cxt.ensure_addrs([
+        (tag1.tag(), tag1.v4_entry.addr.into()),
+        (tag1.tag(), tag1.v6_entry.addr.into()),
+        (tag1.tag(), tag2.v4_entry.addr.into()),
+        (tag2.tag(), tag2.v4_entry.addr.into()),
+        (tag2.tag(), tag2.v6_entry.addr.into()),
+    ])
+    .await?;
+
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG1))
+        .await?;
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr, Some(TAG1))
+        .await?;
+
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG1))
+        .await
+        .expect_err("v4 address was deleted, should see 404")
+        .expect_status(StatusCode::NOT_FOUND);
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr, Some(TAG1))
+        .await
+        .expect_err("v6 address was deleted, should see 404")
+        .expect_status(StatusCode::NOT_FOUND);
 
     cxt.ensure_addrs([
         (tag1.tag(), tag2.v4_entry.addr.into()),
@@ -788,37 +840,195 @@ async fn address_cmds_respect_tags() -> anyhow::Result<()> {
     .await?;
 
     client
-        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr)
-        .await
-        .expect_err("v4 address was deleted, should see 404")
-        .expect_status(StatusCode::NOT_FOUND);
-    client
-        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr)
-        .await
-        .expect_err("v6 address was deleted, should see 404")
-        .expect_status(StatusCode::NOT_FOUND);
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr, Some(TAG2))
+        .await?;
 
-    client.link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr).await?;
-    cxt.ensure_addrs([(tag2.tag(), tag2.v6_entry.addr.into())]).await?;
+    cxt.ensure_addrs([
+        (tag1.tag(), tag2.v4_entry.addr.into()),
+        (tag2.tag(), tag2.v6_entry.addr.into()),
+    ])
+    .await?;
 
     tag2.apply_addrs().await?;
     cxt.ensure_addrs([
+        (tag1.tag(), tag2.v4_entry.addr.into()),
         (tag2.tag(), tag2.v4_entry.addr.into()),
         (tag2.tag(), tag2.v6_entry.addr.into()),
     ])
     .await?;
 
-    client.link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr).await?;
+    client.link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr, None).await?;
     cxt.ensure_addrs([(tag2.tag(), tag2.v6_entry.addr.into())]).await?;
 
     Ok(())
 }
 
-/// Verifies the current known behavior of port_settings_clear, which
-/// is to delete the link and all its config from the port.
+/// Verifies tagged loopback address isolation against a sequence
+/// of CRUD commands.
 ///
-/// This test isn't necessarily endorsing the implementation, but
-/// it does seek to track API's current behavior.
+/// Return code for link and loopback CRUD is not obvious. Say a
+/// caller tries creating or deleting an address that belongs to
+/// another interface. That could reasonably be a 409, 404, or 200.
+/// Since the target audience is reconcilers, this is the policy I
+/// chose: "Return 200 unless some condition prevents the target
+/// state from being reached".
+///
+/// Say, for example, `ifaceB` has an address `addr`. `delete(ifaceA, addr)`
+/// returns 200 NoChange because the end state has `addr` not belonging
+/// to `ifaceA`. But `create(ifaceA, addr)` returns 409 because addr already
+/// belongs to ifaceB, and the end state of this address + ifaceA cannot
+/// be attained.
+///
+/// As of writing, these semantics are only added to the loopback API. Link
+/// is a larger project with its own surface area.
+#[tokio::test]
+async fn loopback_respects_tags() -> anyhow::Result<()> {
+    let no_failures = AsicConfig::uniform_set(TESTING_RADIX, 0.);
+    let (_guard, client) =
+        harness::init_harness("loopback_respects_tags", &no_failures);
+
+    let mut rng = IpRng::new(fname_hash!());
+
+    let loop4 = rng.unique_ipv4();
+    let loop6 = rng.unique_ipv6();
+
+    let cxt = TestContext::new(&client, QSFP0.clone(), LINK0);
+    let mut link = TestAddrs::new(&cxt, &mut rng, TAG1.to_string());
+    link.apply_addrs().await?;
+
+    client
+        .loopback_ipv4_create(&Ipv4Entry { addr: loop4, tag: TAG1.to_string() })
+        .await?
+        .verify_updated("New v4")?;
+    client
+        .loopback_ipv6_create(&Ipv6Entry { addr: loop6, tag: TAG1.to_string() })
+        .await?
+        .verify_updated("New v6")?;
+
+    client
+        .loopback_ipv4_delete(&loop4, Some(TAG2))
+        .await?
+        .verify_no_change("v4 under this tag shouldn't exist")?;
+    client
+        .loopback_ipv6_delete(&loop6, Some(TAG2))
+        .await?
+        .verify_no_change("v6 under this tag doesn't exist")?;
+
+    client
+        .loopback_ipv4_create(&Ipv4Entry { addr: loop4, tag: TAG2.to_string() })
+        .await?
+        .verify_updated("New v4 tag")?;
+    client
+        .loopback_ipv6_create(&Ipv6Entry { addr: loop6, tag: TAG2.to_string() })
+        .await?
+        .verify_updated("New v6 tag")?;
+
+    self::try_steal(&mut link, loop4.into(), TAG1.to_string())
+        .await
+        .expect_err("Link must not steal v4 loopback addr");
+    self::try_steal(&mut link, loop6.into(), TAG1.to_string())
+        .await
+        .expect_err("Link must not steal v6 loopback addr");
+
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &loop4, None)
+        .await
+        .expect_err("Link must not delete v4 loopback addr")
+        .expect_status(StatusCode::NOT_FOUND);
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &loop6, None)
+        .await
+        .expect_err("Link must not delete v6 loopback addr")
+        .expect_status(StatusCode::NOT_FOUND);
+
+    link.verify_addrs_exist(Verify::Exhaustive).await?;
+
+    client
+        .loopback_ipv4_delete(&link.v4_entry.addr, None)
+        .await?
+        .verify_no_change("v4 addr doesn't exist on loopback")?;
+    client
+        .loopback_ipv6_delete(&link.v6_entry.addr, None)
+        .await?
+        .verify_no_change("v6 addr doesn't exist on loopback")?;
+
+    cxt.ensure_loopbacks([
+        (Cow::Borrowed(TAG1), loop4.to_ip()),
+        (Cow::Borrowed(TAG2), loop4.to_ip()),
+        (Cow::Borrowed(TAG1), loop6.to_ip()),
+        (Cow::Borrowed(TAG2), loop6.to_ip()),
+    ])
+    .await?;
+
+    let extra4 = rng.unique_ipv4();
+    let extra6 = rng.unique_ipv6();
+
+    client
+        .loopback_ipv4_create(&Ipv4Entry {
+            addr: extra4,
+            tag: TAG2.to_string(),
+        })
+        .await?
+        .verify_updated("Extra v4")?;
+    client
+        .loopback_ipv6_create(&Ipv6Entry {
+            addr: extra6,
+            tag: TAG2.to_string(),
+        })
+        .await?
+        .verify_updated("Extra v6")?;
+
+    client
+        .loopback_ipv4_delete(&loop4, Some(TAG1))
+        .await?
+        .verify_updated("loop4 should have been deleted")?;
+    client
+        .loopback_ipv6_delete(&loop6, Some(TAG1))
+        .await?
+        .verify_updated("loop6 should have been deleted")?;
+
+    client
+        .loopback_ipv4_delete(&loop4, Some(TAG1))
+        .await?
+        .verify_no_change("v4 addr shouldn't exist")?;
+
+    client
+        .loopback_ipv6_delete(&loop6, Some(TAG1))
+        .await?
+        .verify_no_change("v6 addr shouldn't exist")?;
+
+    cxt.ensure_loopbacks([
+        (Cow::Borrowed(TAG2), loop4.to_ip()),
+        (Cow::Borrowed(TAG2), extra4.to_ip()),
+        (Cow::Borrowed(TAG2), loop6.to_ip()),
+        (Cow::Borrowed(TAG2), extra6.to_ip()),
+    ])
+    .await?;
+
+    client
+        .loopback_ipv4_delete(&extra4, None)
+        .await?
+        .verify_updated("v4 delete should succeed")?;
+    client
+        .loopback_ipv6_delete(&extra6, None)
+        .await?
+        .verify_updated("v6 delete should succeed")?;
+
+    cxt.ensure_loopbacks([
+        (Cow::Borrowed(TAG2), loop4.to_ip()),
+        (Cow::Borrowed(TAG2), loop6.to_ip()),
+    ])
+    .await?;
+
+    Ok(())
+}
+
+/// Verifies port_settings_clear, which deletes the link
+/// and all its config from the port regardless of tag.
+///
+/// Ignoring seems like the best option for now. There's not
+/// an obvious alternative short of making tag ownership a
+/// property of the link itself.
 #[tokio::test]
 async fn settings_clear_ignores_tags() -> anyhow::Result<()> {
     let no_failures = AsicConfig::uniform_set(TESTING_RADIX, 0.0);
@@ -838,8 +1048,7 @@ async fn settings_clear_ignores_tags() -> anyhow::Result<()> {
     tag1.verify_addrs_exist(Verify::NonExhaustive).await?;
     tag2.verify_addrs_exist(Verify::NonExhaustive).await?;
 
-    // Tag2 means nothing here
-    client.port_settings_clear(&cxt.port_id, Some(TAG2)).await?;
+    client.port_settings_clear(&cxt.port_id).await?;
 
     tag1.verify_addrs_exist(Verify::Exhaustive).await.expect_err(
         "Addresses do not exist because we cleared the port settings.",
@@ -934,22 +1143,35 @@ async fn deleted_address_must_exist() -> anyhow::Result<()> {
     tag1.apply_addrs().await?;
 
     client
-        .link_ipv4_delete(&QSFP0, &LINK0, &rng.unique_ipv4())
+        .link_ipv4_delete(&QSFP0, &LINK0, &rng.unique_ipv4(), None)
         .await
         .expect_err("Deleting a non-existent IPv4 addr fails")
         .expect_status(StatusCode::NOT_FOUND);
 
     client
-        .link_ipv6_delete(&QSFP0, &LINK0, &rng.unique_ipv6())
+        .link_ipv6_delete(&QSFP0, &LINK0, &rng.unique_ipv6(), None)
         .await
         .expect_err("Deleting a non-existent IPv6 addr fails")
         .expect_status(StatusCode::NOT_FOUND);
 
-    // Deletion is not currently tagged, so there's no way/reason to test
-    // tag conflicts.
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG2))
+        .await
+        .expect_err("Must not delete an IPv4 address belonging to another tag")
+        .expect_status(StatusCode::NOT_FOUND);
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr, Some(TAG2))
+        .await
+        .expect_err("Must not delete an IPv6 address belonging to another tag")
+        .expect_status(StatusCode::NOT_FOUND);
+    tag1.verify_addrs_exist(Verify::NonExhaustive).await?;
 
-    client.link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr).await?;
-    client.link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr).await?;
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG1))
+        .await?;
+    client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag1.v6_entry.addr, Some(TAG1))
+        .await?;
     tag1.verify_addrs_exist(Verify::NonExhaustive)
         .await
         .expect_err("Addresses were deleted");
@@ -1015,37 +1237,39 @@ async fn apply_allows_multiple_tags() -> anyhow::Result<()> {
     ])
     .await?;
 
-    client.link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr).await?;
+    client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag1.v4_entry.addr, Some(TAG2))
+        .await?;
 
-    cxt.ensure_addrs([
-        (tag1.tag(), tag1.ipv6()),
-        // (tag2.tag(), tag2.ipv4()), requires tagged deletion
-        (tag2.tag(), tag2.ipv6()),
-    ])
-    .await?;
-
-    tag1.apply_addrs().await?;
     cxt.ensure_addrs([
         (tag1.tag(), tag1.ipv4()),
         (tag1.tag(), tag1.ipv6()),
         (tag2.tag(), tag1.ipv6()),
     ])
     .await?;
+
     tag2.apply_addrs().await?;
+    cxt.ensure_addrs([
+        (tag1.tag(), tag1.ipv4()),
+        (tag1.tag(), tag1.ipv6()),
+        (tag2.tag(), tag1.ipv4()),
+        (tag2.tag(), tag1.ipv6()),
+    ])
+    .await?;
 
     cxt.client
-        .port_settings_apply(
-            &QSFP0,
-            Some(TAG1),
-            &TestAddrs::empty_settings(LINK0),
-        )
+        .port_settings_apply(&QSFP0, TAG1, &TestAddrs::empty_settings(LINK0))
         .await?;
 
     cxt.ensure_addrs([(tag2.tag(), tag1.ipv4()), (tag2.tag(), tag1.ipv6())])
         .await?;
 
-    cxt.client.link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr).await?;
-    cxt.client.link_ipv6_delete(&QSFP0, &LINK0, &tag2.v6_entry.addr).await?;
+    cxt.client
+        .link_ipv4_delete(&QSFP0, &LINK0, &tag2.v4_entry.addr, Some(TAG2))
+        .await?;
+    cxt.client
+        .link_ipv6_delete(&QSFP0, &LINK0, &tag2.v6_entry.addr, Some(TAG2))
+        .await?;
 
     cxt.ensure_addrs([]).await?;
 
@@ -1085,17 +1309,17 @@ async fn partial_failures_are_recoverable() -> anyhow::Result<()> {
     );
 
     client
-        .port_settings_clear(&QSFP0, Some(TAG1))
+        .port_settings_clear(&QSFP0)
         .await
         .expect_err("Port couldn't be cleared because IPv4 addr is stuck");
 
-    let mut v4_only = addrs.settings();
+    let mut v4_only = addrs.settings()?;
     for link in v4_only.links.values_mut() {
-        link.addrs.retain(|a| a.is_ipv4());
+        link.addrs.retain(|a| a.inner().is_ipv4());
     }
 
     client
-        .port_settings_apply(&"qsfp1".parse()?, Some(TAG1), &v4_only)
+        .port_settings_apply(&"qsfp1".parse()?, TAG2, &v4_only)
         .await
         .expect_err("Stuck entry cannot be stolen by another interface.")
         .expect_status(StatusCode::CONFLICT);
@@ -1104,11 +1328,12 @@ async fn partial_failures_are_recoverable() -> anyhow::Result<()> {
         link.addrs.push(rng.routable_ipv4().into());
     }
 
-    let mut applied = client
-        .port_settings_apply(&QSFP0, Some(TAG1), &v4_only)
+    client
+        .port_settings_apply(&QSFP0, TAG1, &v4_only)
         .await
-        .context("Apply should succeed because we can at least overwrite the IPv4 table entry")?
-        .into_inner();
+        .context("Apply should succeed because we can at least overwrite the IPv4 table entry")?;
+    let mut applied =
+        client.port_settings_get(&QSFP0, TAG1).await?.into_inner();
 
     self::sort_addrs(&mut v4_only);
     self::sort_addrs(&mut applied);
@@ -1278,13 +1503,9 @@ async fn deletion_doesnt_leak_table_entries() -> anyhow::Result<()> {
     tag1.apply_addrs().await?;
 
     let msg = "Link should not be dropped because that would orphan the stuck table entry";
-    client.port_settings_clear(&QSFP0, None).await.expect_err(msg);
+    client.port_settings_clear(&QSFP0).await.expect_err(msg);
     client
-        .port_settings_apply(
-            &QSFP0,
-            Some(TAG1),
-            &TestAddrs::empty_settings(LINK0),
-        )
+        .port_settings_apply(&QSFP0, TAG1, &TestAddrs::empty_settings(LINK0))
         .await
         .expect_err("Addr cannot be implicitly deleted via apply");
     tag1.verify_addrs_exist(Verify::Exhaustive).await?;
@@ -1324,7 +1545,7 @@ async fn deletion_prevails() -> anyhow::Result<()> {
         let applied = client
             .port_settings_apply(
                 &QSFP0,
-                Some(TAG1),
+                TAG1,
                 &TestAddrs::empty_settings(LINK0),
             )
             .await;
@@ -1340,7 +1561,7 @@ async fn deletion_prevails() -> anyhow::Result<()> {
     .context("Timeout trying to successfully clear addresses")?;
 
     let cleared_addrs = client
-        .port_settings_get(&QSFP0, Some(TAG1))
+        .port_settings_get(&QSFP0, TAG1)
         .await?
         .links
         .get(&LINK0.to_string())
@@ -1410,9 +1631,9 @@ async fn loopback_cannot_steal_addrs() -> anyhow::Result<()> {
     let mut p2 = TestAddrs::new(&cxt2, &mut rng, TAG1.to_string());
 
     let loopback_v4 =
-        Ipv4Entry { addr: rng.routable_ipv4(), tag: TAG1.to_string() };
+        Ipv4Entry { addr: rng.routable_ipv4().inner(), tag: TAG1.to_string() };
     let loopback_v6 =
-        Ipv6Entry { addr: rng.routable_ipv6(), tag: TAG1.to_string() };
+        Ipv6Entry { addr: rng.routable_ipv6().inner(), tag: TAG1.to_string() };
 
     p1.apply_addrs().await?;
     p2.apply_addrs().await?;
@@ -1483,8 +1704,10 @@ async fn basic_multiple_tag_crud() -> anyhow::Result<()> {
     let mut registered = BTreeSet::new();
 
     for tag in tags {
-        let v4_entry = Ipv4Entry { addr: v4, tag: tag.as_ref().to_string() };
-        let v6_entry = Ipv6Entry { addr: v6, tag: tag.as_ref().to_string() };
+        let v4_entry =
+            Ipv4Entry { addr: v4.inner(), tag: tag.as_ref().to_string() };
+        let v6_entry =
+            Ipv6Entry { addr: v6.inner(), tag: tag.as_ref().to_string() };
 
         client.link_ipv4_create(&QSFP0, &link_id, &v4_entry).await?;
         client
@@ -1509,32 +1732,29 @@ async fn basic_multiple_tag_crud() -> anyhow::Result<()> {
             "fetched addrs should match what was registered"
         );
 
-        // TODO::cory: revive this once dpd api supports tags in page tokens
         // Verify pagination works identically.
-        // let one = NonZeroU32::new(1).unwrap();
-        // let mut fetched_stream: BTreeSet<(Cow<'static, str>, IpAddr)> = cxt
-        //     .client
-        //     .link_ipv4_list_stream(&cxt.port_id, &cxt.link_id, Some(one))
-        //     .map_ok(|entry| (entry.tag.into(), entry.addr.into()))
-        //     .try_collect()
-        //     .await?;
+        let one = NonZeroU32::new(1).unwrap();
+        let mut fetched_stream: BTreeSet<(Cow<'static, str>, IpAddr)> = cxt
+            .client
+            .link_ipv4_list_stream(&cxt.port_id, &cxt.link_id, Some(one))
+            .map_ok(|entry| (entry.tag.into(), entry.addr.into()))
+            .try_collect()
+            .await?;
 
-        // let mut v6s = cxt.client.link_ipv6_list_stream(
-        //     &cxt.port_id,
-        //     &cxt.link_id,
-        //     Some(one),
-        // );
-        // while let Some(entry) = v6s.next().await {
-        //     let entry = entry?;
-        //     fetched_stream.insert((entry.tag.into(), entry.addr.into()));
-        // }
-        // assert_eq!(
-        //     fetched, fetched_stream,
-        //     "addr fetch must be identical with and without stream"
-        // );
+        let mut v6s = cxt.client.link_ipv6_list_stream(
+            &cxt.port_id,
+            &cxt.link_id,
+            Some(one),
+        );
+        while let Some(entry) = v6s.next().await {
+            let entry = entry?;
+            fetched_stream.insert((entry.tag.into(), entry.addr.into()));
+        }
+        assert_eq!(
+            fetched, fetched_stream,
+            "addr fetch must be identical with and without stream"
+        );
     }
-
-    // TODO::cory: finish this once we support tagged deletion.
 
     Ok(())
 }
@@ -1679,89 +1899,15 @@ async fn link_local_crud() -> anyhow::Result<()> {
     assert!(cxt.fetch_all_addrs().await?.contains(&(TAG1.into(), ll.into())));
     assert_eq!(client.tfport_data().await?[0].link_local, Some(entry.addr));
 
-    client.link_ipv6_delete(&cxt.port_id, &cxt.link_id, &entry.addr).await?;
+    client
+        .link_ipv6_delete(&cxt.port_id, &cxt.link_id, &entry.addr, Some(TAG1))
+        .await?;
     assert_eq!(client.tfport_data().await?[0].link_local, None);
     client
-        .link_ipv6_delete(&cxt.port_id, &cxt.link_id, &entry.addr)
+        .link_ipv6_delete(&cxt.port_id, &cxt.link_id, &entry.addr, Some(TAG1))
         .await
         .expect_err("Addr shouldn't exist")
         .expect_status(StatusCode::NOT_FOUND);
-
-    Ok(())
-}
-
-/// The port settings API only accepts [`RouterIfaceIpAddr`] addresses.
-/// Link locals are disallowed for two reasons:
-///
-/// 1. An interface may have at most one link local address. If a
-///    reconciler tries applying settings to a link that already has
-///    its link local address, settings apply will always fail due
-///    to the exclusivity constraint. This is a subtle footgun it's
-///    best to avoid.
-/// 2. Our architecture has no need for it. tfportd sets the link local
-///    address and can use the individual `create` endpoint. Whereas
-///    sled-agent and friends may actually prefer to ignore link local
-///    addresses.
-#[tokio::test]
-async fn port_settings_disallows_link_local() -> anyhow::Result<()> {
-    let no_failures = AsicConfig::uniform_set(TESTING_RADIX, 0.0);
-    let (_guard, client) = harness::init_harness(fname!(), &no_failures);
-
-    let mut rng = IpRng::new(fname_hash!());
-
-    let cxt = TestContext::new(&client, QSFP0.clone(), LINK0);
-    let mut conf = TestAddrs::new(&cxt, &mut rng, TAG1.to_string());
-
-    conf.apply_addrs().await?;
-
-    let mut ll =
-        Ipv6Entry { addr: rng.link_local_ipv6().into(), tag: TAG1.to_string() };
-    std::mem::swap(&mut ll.addr, &mut conf.v6_entry.addr);
-    conf.apply_addrs()
-        .await
-        .expect_err("Cannot apply a link local address")
-        .expect_status(StatusCode::BAD_REQUEST);
-    std::mem::swap(&mut ll.addr, &mut conf.v6_entry.addr);
-
-    assert_eq!(client.tfport_data().await?[0].link_local, None);
-
-    client
-        .link_ipv6_create(&cxt.port_id, &cxt.link_id, &ll)
-        .await
-        .context("New link local creation should succeed")?;
-    client
-        .link_ipv6_create(&cxt.port_id, &cxt.link_id, &ll)
-        .await
-        .expect_err("Address should already exist")
-        .expect_status(StatusCode::CONFLICT);
-
-    let mut link_addrs = client
-        .port_settings_get(&cxt.port_id, Some(TAG1))
-        .await?
-        .into_inner()
-        .links
-        .into_iter()
-        .next()
-        .expect("link1 should exist")
-        .1
-        .addrs;
-    let expect_addrs: &mut [IpAddr] =
-        &mut [conf.v4_entry.addr.into(), conf.v6_entry.addr.into()];
-    link_addrs.sort();
-    expect_addrs.sort();
-    assert_eq!(&link_addrs, &expect_addrs);
-
-    client
-        .port_settings_apply(
-            &QSFP0,
-            Some(TAG2),
-            &TestAddrs::empty_settings(LINK0),
-        )
-        .await?;
-    assert_eq!(client.tfport_data().await?[0].link_local, Some(ll.addr));
-
-    client.port_settings_clear(&cxt.port_id, None).await?;
-    assert!(client.tfport_data().await?.is_empty());
 
     Ok(())
 }
@@ -1798,6 +1944,24 @@ expected: {expected:#?}"
         Ok(())
     }
 
+    /// [`Self::ensure_addrs`] but for loopback addresses.
+    async fn ensure_loopbacks<'b>(
+        &self,
+        expected: impl IntoIterator<Item = (Cow<'b, str>, IpAddr)>,
+    ) -> anyhow::Result<()> {
+        let fetched = self.fetch_loopbacks().await?;
+        let expected = expected.into_iter().collect();
+
+        anyhow::ensure!(
+            fetched == expected,
+            "Loopback addresses do not match expectation:
+fetched: {fetched:#?}
+expected: {expected:#?}"
+        );
+
+        Ok(())
+    }
+
     /// Returns all addresses belonging to this link regardless of tag.
     async fn fetch_all_addrs(
         &self,
@@ -1823,6 +1987,30 @@ expected: {expected:#?}"
 
         Ok(fetched)
     }
+
+    /// Returns the switch's loopback addresses as a [`BTreeSet`].
+    async fn fetch_loopbacks(
+        &self,
+    ) -> anyhow::Result<BTreeSet<(Cow<'static, str>, IpAddr)>> {
+        let mut fetched: BTreeSet<_> = self
+            .client
+            .loopback_ipv4_list()
+            .await?
+            .into_inner()
+            .into_iter()
+            .map(|entry| (Cow::Owned(entry.tag), entry.addr.to_ip()))
+            .collect();
+        fetched.extend(
+            self.client
+                .loopback_ipv6_list()
+                .await?
+                .into_inner()
+                .into_iter()
+                .map(|entry| (Cow::Owned(entry.tag), entry.addr.to_ip())),
+        );
+
+        Ok(fetched)
+    }
 }
 
 /// This struct simplifies repetitive CRUD operations
@@ -1838,8 +2026,11 @@ impl<'a> TestAddrs<'a> {
     /// for this port and link.
     fn new(cxt: &'a TestContext<'a>, rng: &mut IpRng, tag: String) -> Self {
         Self {
-            v4_entry: Ipv4Entry { addr: rng.routable_ipv4(), tag: tag.clone() },
-            v6_entry: Ipv6Entry { addr: rng.routable_ipv6(), tag },
+            v4_entry: Ipv4Entry {
+                addr: rng.routable_ipv4().inner(),
+                tag: tag.clone(),
+            },
+            v6_entry: Ipv6Entry { addr: rng.routable_ipv6().inner(), tag },
             cxt,
         }
     }
@@ -1886,12 +2077,19 @@ impl<'a> TestAddrs<'a> {
     async fn apply_addrs(
         &self,
     ) -> Result<(), dpd_client::Error<dpd_client::types::Error>> {
+        let settings = self.settings().map_err(|e| {
+            // This is hacky, but it enables a nice testing pattern.
+            dpd_client::Error::Custom(format!(
+                "Client failed to construct PortSettings: {e:?}"
+            ))
+        })?;
+
         self.cxt
             .client
             .port_settings_apply(
                 &self.cxt.port_id,
-                Some(&self.v4_entry.tag),
-                &self.settings(),
+                &self.v4_entry.tag,
+                &settings,
             )
             .await?;
 
@@ -1899,7 +2097,9 @@ impl<'a> TestAddrs<'a> {
     }
 
     /// Creates a [`PortSettings`] instance for these addresses.
-    fn settings(&self) -> PortSettings {
+    ///
+    /// Fails if any address is not a valid [`RouterIfaceIpAddr`].
+    fn settings(&self) -> anyhow::Result<PortSettings> {
         let mut conf = Self::empty_settings(self.cxt.link_id);
         let link = conf
             .links
@@ -1908,11 +2108,11 @@ impl<'a> TestAddrs<'a> {
 
         link.params.lane = Some(self.cxt.link_id);
         link.addrs.extend_from_slice(&[
-            self.v4_entry.addr.into(),
-            self.v6_entry.addr.into(),
+            RouterIfaceIpAddr::try_new(self.v4_entry.addr.to_ip())?,
+            RouterIfaceIpAddr::try_new(self.v6_entry.addr.to_ip())?,
         ]);
 
-        conf
+        Ok(conf)
     }
 
     /// Creates a new [`PortSettings`] instance for this link
@@ -1941,7 +2141,7 @@ impl<'a> TestAddrs<'a> {
         let mut psget_addrs = self
             .cxt
             .client
-            .port_settings_get(&self.cxt.port_id, Some(&self.v4_entry.tag))
+            .port_settings_get(&self.cxt.port_id, &self.v4_entry.tag)
             .await?
             .links
             .remove(&self.cxt.link_id.to_string())
@@ -1952,7 +2152,10 @@ impl<'a> TestAddrs<'a> {
                     self.cxt.link_id
                 )
             })?
-            .addrs;
+            .addrs
+            .iter()
+            .map(RouterIfaceIpAddr::inner)
+            .collect::<Vec<_>>();
 
         if scope == Verify::Exhaustive {
             self.cxt.ensure_addrs(my_entries).await?;
