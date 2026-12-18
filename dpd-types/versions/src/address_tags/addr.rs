@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 
 use schemars::JsonSchema;
+use schemars::schema::SchemaObject;
 use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
@@ -55,9 +56,8 @@ pub enum RouterIfaceIpAddrErr {
     Hash,
     Serialize,
     Deserialize,
-    JsonSchema,
 )]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[serde(try_from = "IpAddr", into = "IpAddr", rename_all = "snake_case")]
 pub enum RouterIfaceIpAddr {
     V4(RouterIfaceIpv4Addr),
     V6(RouterIfaceIpv6Addr),
@@ -107,31 +107,59 @@ pub struct IpToken<A> {
     pub tag: String,
 }
 
+// By default, `RouterIfaceIpAddr` is serialized as an object of
+// the form `{ tag: "v4/v6", addr }`.
+//
+// IPv4 and IPv6 addresses are distinguishable without an enum variant,
+// and serializing/deserializing them as flat strings is smaller and
+// more readable.
+//
+// schemars v0.8 doesn't respect serde's try_from/into, so the desired
+// shape is described here manually.
+//
+// Consider removing this once dropshot/issues/1375 is resolved.
+impl JsonSchema for RouterIfaceIpAddr {
+    fn schema_name() -> String {
+        stringify!(RouterIfaceIpAddr).to_string()
+    }
+
+    fn json_schema(
+        generator: &mut schemars::r#gen::SchemaGenerator,
+    ) -> schemars::schema::Schema {
+        let mut obj = SchemaObject::from(IpAddr::json_schema(generator));
+        obj.metadata().description = Some(
+            "An IP address that may be registered on a switch interface managed by DPD.".to_string(),
+        );
+        obj.into()
+    }
+}
+
 #[cfg(test)]
 mod addr_tests {
-    use serde_json::json;
+    use std::str::FromStr;
 
     use crate::v16::addr::RouterIfaceIpAddr;
 
     /// [`RouterIfaceIpAddr`] deserialization must block disallowed addresses.
     #[test]
-    fn deserialize() {
-        let bad = json!({
-            "type":"v4",
-            "value":"127.0.0.1"
-        });
-        serde_json::from_str::<RouterIfaceIpAddr>(
-            &serde_json::to_string(&bad).unwrap(),
-        )
-        .expect_err("Localhost not allowed");
+    fn deserialize_bad() {
+        serde_json::from_str::<RouterIfaceIpAddr>(r#""127.0.0.1""#)
+            .expect_err("Localhost not allowed");
+    }
 
-        let good = json!({
-            "type":"v4",
-            "value":"1.2.3.4"
-        });
-        serde_json::from_str::<RouterIfaceIpAddr>(
-            &serde_json::to_string(&good).unwrap(),
+    #[test]
+    fn deserialize_good() {
+        serde_json::from_str::<RouterIfaceIpAddr>(r#""1.2.3.4""#)
+            .expect("Routable addr is allowed");
+    }
+
+    #[test]
+    fn serialize_round_trip() {
+        let before = RouterIfaceIpAddr::from_str("fd00::1").unwrap();
+        let after = serde_json::from_str(
+            &serde_json::to_string(&before).expect("addr should serialize"),
         )
-        .expect("Routable addr is allowed");
+        .expect("addr should deserialize");
+        assert_eq!(before, after);
     }
 }

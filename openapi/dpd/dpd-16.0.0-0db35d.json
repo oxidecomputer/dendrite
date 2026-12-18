@@ -9901,54 +9901,8 @@
       },
       "RouterIfaceIpAddr": {
         "description": "An IP address that may be registered on a switch interface managed by DPD.",
-        "oneOf": [
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "enum": [
-                  "v4"
-                ]
-              },
-              "value": {
-                "$ref": "#/components/schemas/RouterIfaceIpv4Addr"
-              }
-            },
-            "required": [
-              "type",
-              "value"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "type": {
-                "type": "string",
-                "enum": [
-                  "v6"
-                ]
-              },
-              "value": {
-                "$ref": "#/components/schemas/RouterIfaceIpv6Addr"
-              }
-            },
-            "required": [
-              "type",
-              "value"
-            ]
-          }
-        ]
-      },
-      "RouterIfaceIpv4Addr": {
-        "description": "An IPv4 address that may be registered on a switch interface managed by DPD.",
         "type": "string",
-        "format": "ipv4"
-      },
-      "RouterIfaceIpv6Addr": {
-        "description": "An IPv6 address that may be registered on a switch interface managed by DPD.",
-        "type": "string",
-        "format": "ipv6"
+        "format": "ip"
       },
       "RxSigInfo": {
         "description": "Per-lane Rx signal information",

@@ -20,11 +20,11 @@ pub mod network;
 pub mod ports;
 pub mod table;
 
-#[cfg(feature = "test-utils")]
-pub mod test_utils;
-
 pub mod illumos;
 mod smf;
+
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 pub use smf::{SmfError, SmfResult, is_smf_active};
 
