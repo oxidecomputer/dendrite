@@ -49,6 +49,8 @@ pub mod v13;
 pub mod v14;
 #[path = "mcast_external_scope/mod.rs"]
 pub mod v15;
+#[path = "mcast_derived_inner_mac/mod.rs"]
+pub mod v16;
 #[path = "attached_subnets/mod.rs"]
 pub mod v3;
 #[path = "v4_over_v6_routes/mod.rs"]

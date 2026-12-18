@@ -667,7 +667,7 @@ impl<'a> GroupUpdateRollbackContext<'a> {
             self.log_rollback_error(
                 "restore NAT target",
                 &format!("for group {group_ip}"),
-                update_nat_tables(self.switch, group_ip, nat_target.into()),
+                update_nat_tables(self.switch, group_ip, nat_target),
             )
         })();
 
@@ -917,11 +917,7 @@ impl<'a> GroupDeleteRollbackContext<'a> {
         self.log_rollback_error(
             "restore NAT entry",
             &format!("for group {}", self.group_ip()),
-            super::update_nat_tables(
-                self.switch,
-                self.group_ip(),
-                nat_target.into(),
-            ),
+            super::update_nat_tables(self.switch, self.group_ip(), nat_target),
         )
     }
 
@@ -1030,11 +1026,7 @@ mod chaos_tests {
 
     use aal::AsicId;
     use asic::chaos::{CallRange, McOp, TableOp};
-    use common::{
-        network::{MacAddr, NatTarget, Vni, multicast_mac_addr},
-        ports::RearPort,
-        table::TableType,
-    };
+    use common::{network::Vni, ports::RearPort, table::TableType};
     use dpd_types::link::LinkId;
     use dpd_types::mcast::{
         ExactSource, MulticastGroupCreateExternalEntry,
@@ -1389,26 +1381,10 @@ mod chaos_tests {
     }
 
     fn external_nat_target(
-        group_ip: IpAddr,
         underlay_ip: UnderlayMulticastIpv6,
-    ) -> NatTarget {
-        let inner_mac = match group_ip {
-            IpAddr::V4(ip) => {
-                let octets = ip.octets();
-                MacAddr::new(
-                    0x01,
-                    0x00,
-                    0x5e,
-                    octets[1] & 0x7f,
-                    octets[2],
-                    octets[3],
-                )
-            }
-            IpAddr::V6(ip) => multicast_mac_addr(ip),
-        };
-        NatTarget {
-            internal_ip: underlay_ip.into(),
-            inner_mac,
+    ) -> ExternalNatTarget {
+        ExternalNatTarget {
+            internal_ip: underlay_ip,
             vni: Vni::new(100).unwrap(),
         }
     }
@@ -1416,7 +1392,7 @@ mod chaos_tests {
     fn external_entry(
         group_ip: IpAddr,
         tag: &str,
-        nat_target: NatTarget,
+        nat_target: ExternalNatTarget,
         vlan_id: Option<u16>,
         sources: serde_json::Value,
     ) -> MulticastGroupCreateExternalEntry {
@@ -1491,7 +1467,7 @@ mod chaos_tests {
             ["2001:db8::1", "2001:db8::2", "2001:db8::3"]
         };
 
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let sources = source_ips
             .map(|ip| serde_json::json!({ "type": "exact", "value": ip }));
         let entry = external_entry(
@@ -1607,7 +1583,7 @@ mod chaos_tests {
         let before_decap =
             table_usage(&switch, TableType::McastEgressDecapPorts);
 
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let entry = external_entry(
             external_ip,
             "external-vlan-propagation-test",
@@ -1685,7 +1661,7 @@ mod chaos_tests {
         } else {
             (underlay_ip, None)
         };
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-update-test";
 
         let entry = external_entry(
@@ -1750,12 +1726,10 @@ mod chaos_tests {
             tag,
             MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: target_ip.into(),
+                    nat_target: ExternalNatTarget {
+                        internal_ip: target_ip,
                         ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    },
                 },
                 external_forwarding: ExternalForwarding {
                     vlan_id: Some(if target_changed { 10 } else { 20 }),
@@ -1912,7 +1886,7 @@ mod chaos_tests {
                 &switch,
                 "ff04::124".parse().unwrap(),
             );
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-repair-test";
             add_group_external(
                 &switch,
@@ -1943,12 +1917,10 @@ mod chaos_tests {
             );
             let update = || MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: target_ip.into(),
+                    nat_target: ExternalNatTarget {
+                        internal_ip: target_ip,
                         ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    },
                 },
                 external_forwarding: ExternalForwarding { vlan_id: Some(20) },
                 sources: Some(vec![SourceEntry::Exact(
@@ -2077,7 +2049,7 @@ mod chaos_tests {
         let (target_ip, target_key) =
             install_underlay_group_at(&switch, "ff04::124".parse().unwrap());
         let underlay_keys = [underlay_key, target_key];
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-filter-update-test";
         add_group_external(
             &switch,
@@ -2110,12 +2082,7 @@ mod chaos_tests {
             tag,
             MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: internal_ip.into(),
-                        ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    nat_target: ExternalNatTarget { internal_ip, ..nat_target },
                 },
                 external_forwarding: ExternalForwarding {
                     vlan_id: Some(vlan_id),
@@ -2462,7 +2429,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_widening_repair_restores_exact_first() {
+    fn test_external_widening_repair_restores_exact_first() {
         for (group_ip, source_ips, prefix_len, wildcard) in [
             ("224.1.2.3", ["192.0.2.1", "192.0.2.2"], 32, "0.0.0.0/0"),
             ("ff0e::1", ["2001:db8::1", "2001:db8::2"], 128, "::/0"),
@@ -2566,7 +2533,7 @@ mod chaos_tests {
     }
 
     #[test]
-    fn test_vlan_only_rollback_blocks_underlay_updates() {
+    fn test_external_vlan_only_rollback_blocks_underlay_updates() {
         for (group_ip, source_ips, prefix_len) in [
             ("224.1.2.3", ["192.0.2.1", "192.0.2.2", "192.0.2.3"], 32),
             ("ff0e::1", ["2001:db8::1", "2001:db8::2", "2001:db8::3"], 128),
@@ -2702,7 +2669,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     tag,
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     None,
                     serde_json::json!([
                         { "type": "exact", "value": source_ip }
@@ -2736,7 +2703,7 @@ mod chaos_tests {
             let wildcard_table = any_source_table(external_ip);
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, _) = install_underlay_group(&switch);
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-unlisted-cleanup-test";
             add_group_external(
                 &switch,
@@ -2784,7 +2751,7 @@ mod chaos_tests {
                 tag,
                 MulticastGroupUpdateExternalEntry {
                     internal_forwarding: ExternalInternalForwarding {
-                        nat_target: nat_target.try_into().unwrap(),
+                        nat_target,
                     },
                     external_forwarding: ExternalForwarding { vlan_id: None },
                     sources: Some(vec![SourceEntry::Any]),
@@ -2892,7 +2859,7 @@ mod chaos_tests {
                 &switch,
                 "ff04::124".parse().unwrap(),
             );
-            let stale_target = external_nat_target(external_ip, stale_ip);
+            let stale_target = external_nat_target(stale_ip);
             match external_ip {
                 IpAddr::V4(group) => {
                     table::mcast::mcast_nat::set_ipv4_entry(
@@ -2944,7 +2911,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     "external-create-unlisted-test",
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     None,
                     serde_json::json!([
                         { "type": "exact", "value": source_ip }
@@ -3014,7 +2981,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     "external-create-list-failure-test",
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     None,
                     serde_json::json!([
                         { "type": "exact", "value": source_ip }
@@ -3058,7 +3025,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     tag,
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     None,
                     serde_json::json!([
                         { "type": "exact", "value": first_source },
@@ -3106,7 +3073,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     tag,
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     Some(10),
                     serde_json::Value::Null,
                 ),
@@ -3340,7 +3307,7 @@ mod chaos_tests {
             let (route_table, _, nat_table) = external_tables(external_ip);
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, underlay_key) = install_underlay_group(&switch);
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-create-reservation-test";
             let create = || {
                 external_entry(
@@ -3388,7 +3355,7 @@ mod chaos_tests {
                     external_entry(
                         other_ip,
                         tag,
-                        external_nat_target(other_ip, underlay_ip),
+                        external_nat_target(underlay_ip),
                         None,
                         serde_json::Value::Null,
                     ),
@@ -3482,7 +3449,7 @@ mod chaos_tests {
             external_entry(
                 external_ip,
                 tag,
-                external_nat_target(external_ip, underlay_ip),
+                external_nat_target(underlay_ip),
                 Some(10),
                 serde_json::Value::Null,
             ),
@@ -3526,7 +3493,7 @@ mod chaos_tests {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (switch, _logs) = chaos_switch(Config::default());
             let (underlay_ip, underlay_key) = install_underlay_group(&switch);
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-create-repair-test";
             let create = || {
                 external_entry(
@@ -3590,7 +3557,7 @@ mod chaos_tests {
                 &switch,
                 "ff04::124".parse().unwrap(),
             );
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-retarget-repair-test";
             add_group_external(
                 &switch,
@@ -3607,12 +3574,10 @@ mod chaos_tests {
 
             let retarget = || MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: target_ip.into(),
+                    nat_target: ExternalNatTarget {
+                        internal_ip: target_ip,
                         ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    },
                 },
                 external_forwarding: ExternalForwarding { vlan_id: None },
                 sources: None,
@@ -3687,7 +3652,7 @@ mod chaos_tests {
                     &switch,
                     "ff04::124".parse().unwrap(),
                 );
-                let nat_target = external_nat_target(external_ip, underlay_ip);
+                let nat_target = external_nat_target(underlay_ip);
                 let tag = "retarget-source-rollback-test";
                 add_group_external(
                     &switch,
@@ -3739,12 +3704,10 @@ mod chaos_tests {
                     tag,
                     MulticastGroupUpdateExternalEntry {
                         internal_forwarding: ExternalInternalForwarding {
-                            nat_target: NatTarget {
-                                internal_ip: target_ip.into(),
+                            nat_target: ExternalNatTarget {
+                                internal_ip: target_ip,
                                 ..nat_target
-                            }
-                            .try_into()
-                            .unwrap(),
+                            },
                         },
                         external_forwarding: ExternalForwarding {
                             vlan_id: Some(20),
@@ -3906,7 +3869,7 @@ mod chaos_tests {
         switch: Switch,
         external_ip: IpAddr,
         tag: &'static str,
-        nat_target: NatTarget,
+        nat_target: ExternalNatTarget,
         underlay_ip: UnderlayMulticastIpv6,
         underlay_key: GroupKey,
         target_ip: UnderlayMulticastIpv6,
@@ -3926,12 +3889,10 @@ mod chaos_tests {
                 self.tag,
                 MulticastGroupUpdateExternalEntry {
                     internal_forwarding: ExternalInternalForwarding {
-                        nat_target: NatTarget {
-                            internal_ip: internal_ip.into(),
+                        nat_target: ExternalNatTarget {
+                            internal_ip,
                             ..self.nat_target
-                        }
-                        .try_into()
-                        .unwrap(),
+                        },
                     },
                     external_forwarding: ExternalForwarding {
                         vlan_id: Some(vlan_id),
@@ -3968,7 +3929,7 @@ mod chaos_tests {
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
         let (target_ip, target_key) =
             install_underlay_group_at(&switch, "ff04::124".parse().unwrap());
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "pending-retarget-test";
 
         add_group_external(
@@ -4101,7 +4062,7 @@ mod chaos_tests {
                 external_entry(
                     other_ip,
                     fixture.tag,
-                    external_nat_target(other_ip, fixture.target_ip),
+                    external_nat_target(fixture.target_ip),
                     Some(30),
                     serde_json::Value::Null,
                 ),
@@ -4203,7 +4164,7 @@ mod chaos_tests {
         } else {
             (underlay_ip, underlay_key)
         };
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-restore-test";
 
         let entry =
@@ -4233,12 +4194,10 @@ mod chaos_tests {
             tag,
             MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: target_ip.into(),
+                    nat_target: ExternalNatTarget {
+                        internal_ip: target_ip,
                         ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    },
                 },
                 external_forwarding: ExternalForwarding {
                     vlan_id: Some(if target_changed { 10 } else { 20 }),
@@ -4306,7 +4265,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     tag,
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     None,
                     serde_json::Value::Null,
                 ),
@@ -4329,9 +4288,7 @@ mod chaos_tests {
                 tag,
                 MulticastGroupUpdateExternalEntry {
                     internal_forwarding: ExternalInternalForwarding {
-                        nat_target: external_nat_target(external_ip, target_ip)
-                            .try_into()
-                            .unwrap(),
+                        nat_target: external_nat_target(target_ip),
                     },
                     external_forwarding: ExternalForwarding { vlan_id: None },
                     sources: None,
@@ -4363,7 +4320,7 @@ mod chaos_tests {
 
             let (switch, logs) = chaos_switch(config);
             let (underlay_ip, _) = install_underlay_group(&switch);
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let tag = "external-restore-rollback-test";
 
             let entry = serde_json::from_value::<
@@ -4389,7 +4346,7 @@ mod chaos_tests {
                 tag,
                 MulticastGroupUpdateExternalEntry {
                     internal_forwarding: ExternalInternalForwarding {
-                        nat_target: nat_target.try_into().unwrap(),
+                        nat_target,
                     },
                     external_forwarding: ExternalForwarding {
                         vlan_id: Some(20),
@@ -4420,10 +4377,8 @@ mod chaos_tests {
                 let external_ip: IpAddr = external_ip.parse().unwrap();
                 let (route_table, _, nat_table) = external_tables(external_ip);
                 let wildcard_table = any_source_table(external_ip);
-                let old_target = external_nat_target(
-                    external_ip,
-                    "ff04::123".parse().unwrap(),
-                );
+                let old_target =
+                    external_nat_target("ff04::123".parse().unwrap());
                 let entry = external_entry(
                     external_ip,
                     "external-create-set-test",
@@ -4435,7 +4390,7 @@ mod chaos_tests {
                 configure_external_tables(
                     &switch,
                     entry.group_ip().into(),
-                    entry.internal_forwarding().nat_target.into(),
+                    entry.internal_forwarding().nat_target,
                     entry.external_forwarding().vlan_id,
                     &sources,
                 )
@@ -4448,10 +4403,8 @@ mod chaos_tests {
                     }
                 }
 
-                let new_target = external_nat_target(
-                    external_ip,
-                    "ff04::456".parse().unwrap(),
-                );
+                let new_target =
+                    external_nat_target("ff04::456".parse().unwrap());
 
                 for vlan_id in [Some(20), None] {
                     let entry = external_entry(
@@ -4464,7 +4417,7 @@ mod chaos_tests {
                     configure_external_tables(
                         &switch,
                         entry.group_ip().into(),
-                        entry.internal_forwarding().nat_target.into(),
+                        entry.internal_forwarding().nat_target,
                         entry.external_forwarding().vlan_id,
                         &sources,
                     )
@@ -4486,7 +4439,6 @@ mod chaos_tests {
                         nat["entries"][0]["action_args"],
                         serde_json::json!({
                             "target": new_target.internal_ip.to_string(),
-                            "inner_mac": new_target.inner_mac.to_string(),
                             "vni": new_target.vni.as_u32().to_string(),
                         })
                     );
@@ -4510,7 +4462,7 @@ mod chaos_tests {
             let external_ip: IpAddr = group_ip.parse().unwrap();
             let (route_table, source_table, nat_table) =
                 external_tables(external_ip);
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let stale_source: IpAddr = stale_source.parse().unwrap();
 
             match (external_ip, stale_source) {
@@ -4713,7 +4665,7 @@ mod chaos_tests {
         let external_ip: IpAddr = "ff0e::1".parse().unwrap();
         let group_ip = ExternalMulticastIp::new(external_ip).unwrap();
         let external_key = GroupKey::external(group_ip);
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-abandon-test";
         let entry =
             serde_json::from_value::<MulticastGroupCreateExternalEntry>(
@@ -4744,12 +4696,7 @@ mod chaos_tests {
         let update = |internal_ip: UnderlayMulticastIpv6| {
             MulticastGroupUpdateExternalEntry {
                 internal_forwarding: ExternalInternalForwarding {
-                    nat_target: NatTarget {
-                        internal_ip: internal_ip.into(),
-                        ..nat_target
-                    }
-                    .try_into()
-                    .unwrap(),
+                    nat_target: ExternalNatTarget { internal_ip, ..nat_target },
                 },
                 external_forwarding: ExternalForwarding { vlan_id: None },
                 sources: None,
@@ -4817,7 +4764,7 @@ mod chaos_tests {
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
 
         let external_ip: IpAddr = "ff0e::1".parse().unwrap();
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let entry =
             serde_json::from_value::<MulticastGroupCreateExternalEntry>(
                 serde_json::json!({
@@ -5235,7 +5182,7 @@ mod chaos_tests {
             let entry = external_entry(
                 external_ip,
                 "external-deleted-underlay-test",
-                external_nat_target(external_ip, underlay_ip),
+                external_nat_target(underlay_ip),
                 Some(10),
                 serde_json::Value::Null,
             );
@@ -5271,7 +5218,7 @@ mod chaos_tests {
 
         let (switch, logs) = chaos_switch(config);
         let (underlay_ip, _) = install_underlay_group(&switch);
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-del-nat-failure-test";
 
         let entry =
@@ -5402,7 +5349,7 @@ mod chaos_tests {
         for (external_ip, underlay_ip) in
             external_ips.into_iter().zip(underlay_ips)
         {
-            let nat_target = external_nat_target(external_ip, underlay_ip);
+            let nat_target = external_nat_target(underlay_ip);
             let entry = serde_json::from_value::<
                 MulticastGroupCreateExternalEntry,
             >(serde_json::json!({
@@ -5520,7 +5467,7 @@ mod chaos_tests {
             external_entry(
                 external_ip,
                 tag,
-                external_nat_target(external_ip, underlay_ip),
+                external_nat_target(underlay_ip),
                 Some(10),
                 serde_json::json!([{ "type": "exact", "value": "192.0.2.1" }]),
             ),
@@ -5659,7 +5606,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     tag,
-                    external_nat_target(external_ip, underlay_ip),
+                    external_nat_target(underlay_ip),
                     Some(10),
                     serde_json::json!([{ "type": "exact", "value": source }]),
                 ),
@@ -5739,7 +5686,7 @@ mod chaos_tests {
             external_tables(external_ip);
         let (switch, logs) = chaos_switch(Config::default());
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-del-restore-failure-test";
         let group_ip = ExternalMulticastIp::new(external_ip).unwrap();
         let external_key = GroupKey::external(group_ip);
@@ -5822,7 +5769,7 @@ mod chaos_tests {
                 let (switch, logs) = chaos_switch(Config::default());
                 let (underlay_ip, _) = install_underlay_group(&switch);
                 let (_, source_table, _) = external_tables(external_ip);
-                let nat_target = external_nat_target(external_ip, underlay_ip);
+                let nat_target = external_nat_target(underlay_ip);
                 let tag = "external-restore-sources-test";
                 let initial_sources = [first, second];
                 let init_sources = initial_sources.map(
@@ -5887,7 +5834,7 @@ mod chaos_tests {
                     tag,
                     MulticastGroupUpdateExternalEntry {
                         internal_forwarding: ExternalInternalForwarding {
-                            nat_target: nat_target.try_into().unwrap(),
+                            nat_target,
                         },
                         external_forwarding: ExternalForwarding {
                             vlan_id: Some(10),
@@ -6038,7 +5985,7 @@ mod chaos_tests {
         let (route_table, _, nat_table) = external_tables(external_ip);
         let (switch, logs) = chaos_switch(Config::default());
         let (underlay_ip, underlay_key) = install_underlay_group(&switch);
-        let nat_target = external_nat_target(external_ip, underlay_ip);
+        let nat_target = external_nat_target(underlay_ip);
         let tag = "external-del-missing-bitmap-test";
 
         let entry =
@@ -6308,7 +6255,7 @@ mod chaos_tests {
                 }
                 let (switch, logs) = chaos_switch(config);
                 let (underlay_ip, _) = install_underlay_group(&switch);
-                let nat_target = external_nat_target(external_ip, underlay_ip);
+                let nat_target = external_nat_target(underlay_ip);
                 let tag = "external-source-filter-repair-test";
                 add_group_external(
                     &switch,
@@ -6345,7 +6292,7 @@ mod chaos_tests {
                     tag,
                     MulticastGroupUpdateExternalEntry {
                         internal_forwarding: ExternalInternalForwarding {
-                            nat_target: nat_target.try_into().unwrap(),
+                            nat_target,
                         },
                         external_forwarding: ExternalForwarding {
                             vlan_id: None,
@@ -6410,8 +6357,7 @@ mod chaos_tests {
                     let external_ip: IpAddr = external_ip.parse().unwrap();
                     let (route_table, _, nat_table) =
                         external_tables(external_ip);
-                    let nat_target =
-                        external_nat_target(external_ip, underlay_ip);
+                    let nat_target = external_nat_target(underlay_ip);
                     let tag = "external-put-repair-test";
                     let entry = serde_json::from_value::<
                         MulticastGroupCreateExternalEntry,
@@ -6463,11 +6409,7 @@ mod chaos_tests {
                             tag,
                             MulticastGroupUpdateExternalEntry {
                                 internal_forwarding:
-                                    ExternalInternalForwarding {
-                                        nat_target: nat_target
-                                            .try_into()
-                                            .unwrap(),
-                                    },
+                                    ExternalInternalForwarding { nat_target },
                                 external_forwarding: ExternalForwarding {
                                     vlan_id,
                                 },
@@ -7008,7 +6950,7 @@ mod chaos_tests {
                 external_entry(
                     external_ip,
                     "external-read-repair-test",
-                    external_nat_target(external_ip, membership_group_ip()),
+                    external_nat_target(membership_group_ip()),
                     Some(100),
                     serde_json::Value::Null,
                 ),
@@ -7700,7 +7642,7 @@ mod chaos_tests {
                     external_entry(
                         external_ip,
                         "external-failed-resync-test",
-                        external_nat_target(external_ip, membership_group_ip()),
+                        external_nat_target(membership_group_ip()),
                         None,
                         serde_json::Value::Null,
                     ),

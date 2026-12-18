@@ -17,6 +17,18 @@ const bit<9> USER_SPACE_SERVICE_PORT = 192;
 #include <constants.p4>
 #include <parser.p4>
 
+// IPv4 multicast MAC: 01:00:5e followed by the low 23 bits of the group (see
+// RFC 1112 §6.4).
+mac_addr_t ipv4_mcast_mac(in ipv4_addr_t group) {
+	return 24w0x01005e ++ 1w0 ++ group[22:0];
+}
+
+// IPv6 multicast MAC: 33:33 followed by the low 32 bits of the group (see
+// RFC 2464 §7).
+mac_addr_t ipv6_mcast_mac(in ipv6_addr_t group) {
+	return 16w0x3333 ++ group[31:0];
+}
+
 // Includes the checksum for the original data, the geneve header, the
 // outer udp header, and the outer ipv6 pseudo-header.
 // NOTE: safe to include geneve oxg_ext_tag here (via nat_ingress_csum)
@@ -662,10 +674,10 @@ control NatIngress (
 	}
 
 
-	action mcast_forward_ipv4_to(ipv6_addr_t target, mac_addr_t inner_mac, geneve_vni_t vni) {
+	action mcast_forward_ipv4_to(ipv6_addr_t target, geneve_vni_t vni) {
 		meta.nat_ingress_hit = true;
 		meta.nat_ingress_tgt = target;
-		meta.nat_inner_mac = inner_mac;
+		meta.nat_inner_mac = ipv4_mcast_mac(hdr.ipv4.dst_addr);
 		meta.nat_geneve_vni = vni;
 		meta.encap_needed = true;
 		mcast_ipv4_ingress_ctr.count();
@@ -692,10 +704,10 @@ control NatIngress (
 		counters = mcast_ipv4_ingress_ctr;
 	}
 
-	action mcast_forward_ipv6_to(ipv6_addr_t target, mac_addr_t inner_mac, geneve_vni_t vni) {
+	action mcast_forward_ipv6_to(ipv6_addr_t target, geneve_vni_t vni) {
 		meta.nat_ingress_hit = true;
 		meta.nat_ingress_tgt = target;
-		meta.nat_inner_mac = inner_mac;
+		meta.nat_inner_mac = ipv6_mcast_mac(hdr.ipv6.dst_addr);
 		meta.nat_geneve_vni = vni;
 		meta.encap_needed = true;
 
@@ -1647,39 +1659,16 @@ control MulticastMacRewrite(
 	apply {
 		if (mac_rewrite.apply().hit) {
 			// Derive the destination MAC based on IP type.
-			// IPV4: https://www.rfc-editor.org/rfc/rfc1112.html#section-6.4
-			// IPV6: https://www.rfc-editor.org/rfc/rfc2464.html
-			if (hdr.ipv4.isValid() || (!hdr.geneve.isValid() && hdr.inner_ipv4.isValid())) {
-				// IPv4 multicast MAC address (01:00:5e + 23 bits of IP)
-				bit<48> mcast_mac = 0;
-				// Set the first three bytes to 01:00:5e (0x01005e)
-				mcast_mac = (bit<48>)0x01005e << 24;
-
-				bit<24> ip_suffix;
-				// Take the last 23 bits of IPv4 address and append them
-				// We mask the first byte to clear the top bit
-				if (hdr.ipv4.isValid()) {
-					ip_suffix = (bit<24>)(hdr.ipv4.dst_addr & 0x007fffff);
-				} else {
-					ip_suffix = (bit<24>)(hdr.inner_ipv4.dst_addr & 0x007fffff);
-				}
-
-				hdr.ethernet.dst_mac = mcast_mac | ((bit<48>)ip_suffix);
-			} else if (hdr.ipv6.isValid() || (!hdr.geneve.isValid() && hdr.inner_ipv6.isValid())) {
-				// IPv6 multicast MAC address (33:33 + last 32 bits of IPv6)
-				bit<48> mcast_mac = 0;
-				// Set the first two bytes to 33:33
-				mcast_mac = (bit<48>)0x3333 << 32;
-
-				bit<48> ip_suffix;
-				// Take the last 32 bits of IPv6 address and append them
-				if (hdr.ipv6.isValid()) {
-					ip_suffix = (bit<48>)(hdr.ipv6.dst_addr[31:0]);
-				} else {
-					ip_suffix = (bit<48>)(hdr.inner_ipv6.dst_addr[31:0]);
-				}
-
-				hdr.ethernet.dst_mac = mcast_mac | ip_suffix;
+			if (hdr.ipv4.isValid()) {
+				hdr.ethernet.dst_mac = ipv4_mcast_mac(hdr.ipv4.dst_addr);
+			} else if (!hdr.geneve.isValid() && hdr.inner_ipv4.isValid()) {
+				hdr.ethernet.dst_mac =
+				    ipv4_mcast_mac(hdr.inner_ipv4.dst_addr);
+			} else if (hdr.ipv6.isValid()) {
+				hdr.ethernet.dst_mac = ipv6_mcast_mac(hdr.ipv6.dst_addr);
+			} else if (!hdr.geneve.isValid() && hdr.inner_ipv6.isValid()) {
+				hdr.ethernet.dst_mac =
+				    ipv6_mcast_mac(hdr.inner_ipv6.dst_addr);
 			}
 		}
 	}

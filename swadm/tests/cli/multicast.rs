@@ -9,7 +9,6 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 
 use anyhow::Context;
-use oxnet::MulticastMac;
 use serial_test::serial;
 
 use crate::cmd;
@@ -580,10 +579,6 @@ async fn create_mixed_tag_groups(
                 internal_forwarding: types::ExternalInternalForwarding {
                     nat_target: types::ExternalNatTarget {
                         internal_ip: underlay,
-                        inner_mac: common::network::MacAddr::from(
-                            EXT_IPV4_MIXED_TAG.derive_multicast_mac(),
-                        )
-                        .into(),
                         vni: common::network::Vni::new(EXT_VNI)?,
                     },
                 },

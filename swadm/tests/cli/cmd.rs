@@ -398,12 +398,12 @@ mod test {
     fn mask_group_ids_in_list() {
         let list = "\
 Group IP       Kind      Ext Group ID  UL Group ID  Tag   Detail
-232.123.45.99  external  65534         -            test  nat=ff04::5ad:1 mac=01:00:5e:7b:2d:63 vni=777 vlan=100 src=10.0.0.1
+232.123.45.99  external  65534         -            test  nat=ff04::5ad:1 vni=777 vlan=100 src=10.0.0.1
 ff04::5ad:1    underlay  65534         65533        test  int0/0(underlay)
 ";
         let expected = "\
 Group IP       Kind      Ext Group ID  UL Group ID  Tag   Detail
-232.123.45.99  external  #####         -            test  nat=ff04::5ad:1 mac=01:00:5e:7b:2d:63 vni=777 vlan=100 src=10.0.0.1
+232.123.45.99  external  #####         -            test  nat=ff04::5ad:1 vni=777 vlan=100 src=10.0.0.1
 ff04::5ad:1    underlay  #####         #####        test  int0/0(underlay)
 ";
         let mut out = Output::Stdout(list.to_string());

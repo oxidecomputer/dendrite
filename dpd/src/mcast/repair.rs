@@ -161,19 +161,19 @@ pub(super) fn repair_pending_external_group(
             // The attempted NAT target may still receive traffic. Restore
             // the original target before reinstalling the external group's
             // original source filters.
-            update_nat_tables(s, group_ip, nat_target.into())?;
+            update_nat_tables(s, group_ip, nat_target)?;
             set_source_filters(s, group_ip, sources)
         } else {
             // Restore the source filters before writing a NAT entry that
             // may resume forwarding.
             set_source_filters(s, group_ip, sources)?;
-            update_nat_tables(s, group_ip, nat_target.into())
+            update_nat_tables(s, group_ip, nat_target)
         }
     };
 
     let repaired = match sources {
         SourceFilter::Any => repair_route(mcast)
-            .and_then(|()| update_nat_tables(s, group_ip, nat_target.into()))
+            .and_then(|()| update_nat_tables(s, group_ip, nat_target))
             .and_then(|()| set_source_filters(s, group_ip, sources))
             .and_then(|()| clear_unwanted_sources(mcast)),
         SourceFilter::Exact(_) if wildcard_cleanup_pending => {

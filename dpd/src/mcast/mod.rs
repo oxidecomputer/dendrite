@@ -45,7 +45,6 @@ use std::{
 };
 
 use aal::{AsicError, AsicId, AsicMulticastOps};
-use common::network::NatTarget;
 use dpd_types::mcast::{
     Direction, ExternalForwarding, ExternalInternalForwarding,
     ExternalMulticastIp, ExternalNatTarget, IpSrc,
@@ -1201,7 +1200,7 @@ fn clear_external_entries(s: &Switch, group_ip: IpAddr) -> DpdResult<()> {
 fn configure_external_tables(
     s: &Switch,
     group_ip: IpAddr,
-    nat_target: NatTarget,
+    nat_target: ExternalNatTarget,
     vlan_id: Option<u16>,
     sources: &SourceFilter,
 ) -> DpdResult<()> {
@@ -1653,7 +1652,7 @@ fn update_external_tables(
         // Update NAT target -> external groups always have NAT targets
         original_nat =
             group_entry.nat_target().filter(|old| *old != new_nat_target);
-        update_nat_tables(s, group_ip, new_nat_target.into())?;
+        update_nat_tables(s, group_ip, new_nat_target)?;
 
         if let Some(group) = stale_bitmap {
             attempted_stale = Some(group);
@@ -1953,7 +1952,7 @@ fn delete_group_from_asic(
 fn update_nat_tables(
     s: &Switch,
     group_ip: IpAddr,
-    new_nat_target: NatTarget,
+    new_nat_target: ExternalNatTarget,
 ) -> DpdResult<()> {
     match group_ip {
         IpAddr::V4(ipv4) => {
@@ -2285,17 +2284,13 @@ mod tests {
     #[test]
     fn test_nat_target_group_must_exist() {
         let mcast_data = MulticastGroupData::new();
-        let nat_target = NatTarget {
+        let nat_target = ExternalNatTarget {
             internal_ip: "ff04::1".parse().unwrap(),
-            inner_mac: common::network::MacAddr::new(1, 0, 0x5e, 0, 0, 1),
             vni: common::network::Vni::new(1).unwrap(),
         };
 
         let err = mcast_data
-            .get_nat_target_group(
-                "239.1.1.1".parse().unwrap(),
-                nat_target.try_into().unwrap(),
-            )
+            .get_nat_target_group("239.1.1.1".parse().unwrap(), nat_target)
             .unwrap_err();
         assert!(matches!(err, DpdError::MissingNatTarget(_)), "{err:?}");
     }
@@ -2508,7 +2503,6 @@ mod tests {
                 "internal_forwarding": {
                     "nat_target": {
                         "internal_ip": "ff04::1",
-                        "inner_mac": { "a": [1, 0, 94, 0, 0, 1] },
                         "vni": 100,
                     }
                 },

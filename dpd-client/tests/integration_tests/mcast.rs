@@ -287,7 +287,6 @@ fn get_tag(response: &types::MulticastGroupResponse) -> &String {
 fn create_nat_target_ipv4() -> types::ExternalNatTarget {
     types::ExternalNatTarget {
         internal_ip: MULTICAST_NAT_IP.try_into().unwrap(),
-        inner_mac: MacAddr::new(0x11, 0x22, 0x33, 0x44, 0x55, 0x66).into(),
         vni: 100.try_into().unwrap(),
     }
 }
@@ -295,7 +294,6 @@ fn create_nat_target_ipv4() -> types::ExternalNatTarget {
 fn create_nat_target_ipv6() -> types::ExternalNatTarget {
     types::ExternalNatTarget {
         internal_ip: MULTICAST_NAT_IP.try_into().unwrap(),
-        inner_mac: MacAddr::new(0x11, 0x22, 0x33, 0x44, 0x55, 0x66).into(),
         vni: 101.try_into().unwrap(),
     }
 }
@@ -412,7 +410,13 @@ fn prepare_expected_pkt(
                 let mut encapped = send_pkt.clone();
                 let eth = encapped.hdrs.eth_hdr.as_mut().unwrap();
                 eth.eth_smac = MacAddr::new(0, 0, 0, 0, 0, 0);
-                eth.eth_dmac = nat.inner_mac.clone().into();
+                eth.eth_dmac = send_pkt
+                    .dst()
+                    .unwrap()
+                    .get_ip("destination")
+                    .unwrap()
+                    .derive_multicast_mac()
+                    .into();
                 eth.eth_8021q = None;
                 encapped.deparse().unwrap().to_vec()
             };
@@ -756,7 +760,6 @@ async fn test_vlan_propagation_to_internal() -> TestResult {
     // Create external group that references the admin-scoped group
     let nat_target = types::ExternalNatTarget {
         internal_ip: "ff04::200".parse().unwrap(), // References admin-scoped group
-        inner_mac: MacAddr::new(0x03, 0x00, 0x00, 0x00, 0x00, 0x03).into(),
         vni: 200.try_into().unwrap(),
     };
 
@@ -1101,8 +1104,6 @@ async fn test_group_api_lifecycle() {
     // Update the group
     let updated_nat_target = types::ExternalNatTarget {
         internal_ip: MULTICAST_NAT_IP.try_into().unwrap(),
-        inner_mac: MacAddr::from(MULTICAST_NAT_IP.derive_multicast_mac())
-            .into(),
         vni: 200.try_into().unwrap(),
     };
 
@@ -2040,8 +2041,13 @@ async fn test_ipv4_multicast_basic_replication_nat_ingress() -> TestResult {
     .await;
 
     // Create IPv4 external multicast group with NAT target
-    // This group handles external traffic and references the underlay group via NAT target
-    let multicast_ip = IpAddr::V4(MULTICAST_TEST_IPV4);
+    //
+    // This group handles external traffic and references the underlay group via
+    // NAT target
+    //
+    // Bit 23 of the group is set explicitly, which RFC 1112 §6.4 drops from
+    // the MAC.
+    let multicast_ip = IpAddr::V4(Ipv4Addr::new(239, 129, 1, 1));
     let vlan = Some(10);
 
     let external_members = [
@@ -5802,7 +5808,6 @@ async fn test_external_group_nat_target_validation() -> TestResult {
     // Creating external group with NAT target referencing non-existent group should fail
     let nonexistent_nat_target = types::ExternalNatTarget {
         internal_ip: "ff04::1".parse().unwrap(), // Admin-scoped IPv6 that does not exist
-        inner_mac: MacAddr::new(0x03, 0x00, 0x00, 0x00, 0x00, 0x01).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -5868,7 +5873,6 @@ async fn test_external_group_nat_target_validation() -> TestResult {
     // Test 3: Now create external group with valid NAT target
     let valid_nat_target = types::ExternalNatTarget {
         internal_ip: "ff04::1".parse().unwrap(), // References the admin-scoped group we just created
-        inner_mac: MacAddr::new(0x03, 0x00, 0x00, 0x00, 0x00, 0x02).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -5907,8 +5911,6 @@ async fn test_external_group_nat_target_validation() -> TestResult {
             internal_forwarding: types::ExternalInternalForwarding {
                 nat_target: types::ExternalNatTarget {
                     internal_ip: "ff04::2".parse().unwrap(),
-                    inner_mac: MacAddr::new(0x03, 0x00, 0x00, 0x00, 0x00, 0x03)
-                        .into(),
                     vni: 101.try_into().unwrap(),
                 },
             },
@@ -6281,7 +6283,6 @@ async fn test_multicast_empty_then_add_members_ipv6() -> TestResult {
 
     let nat_target = types::ExternalNatTarget {
         internal_ip: ipv6.try_into().unwrap(),
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x00, 0x00, 0x01).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -6659,7 +6660,6 @@ async fn test_multicast_empty_then_add_members_ipv4() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6 address"),
         },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x02, 0x64).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -7041,7 +7041,6 @@ async fn test_multicast_create_missing_nat_target_preserves_state() -> TestResul
     };
     let nat_target = types::ExternalNatTarget {
         internal_ip: invalid_internal_ip.try_into().unwrap(),
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x02, 0x66).into(),
         vni: 200.try_into().unwrap(),
     };
 
@@ -7229,151 +7228,6 @@ async fn test_multicast_rollback_member_update_failure() -> TestResult {
 
 #[tokio::test]
 #[ignore]
-async fn test_multicast_update_invalid_nat_mac_preserves_state() -> TestResult {
-    let switch = &*get_switch().await;
-
-    let internal_group_ip = IpAddr::V6(Ipv6Addr::new(
-        ADMIN_LOCAL_MULTICAST_PREFIX,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        104,
-    ));
-    let external_group_ip = IpAddr::V4(Ipv4Addr::new(224, 1, 2, 104));
-
-    // Create internal group
-    create_test_multicast_group(
-        switch,
-        internal_group_ip,
-        Some(&TEST_TAG),
-        &[(PhysPort(15), types::Direction::External)],
-        None,
-        types::ExternalForwarding { vlan_id: None },
-        None,
-    )
-    .await;
-
-    // Create external group with NAT
-    let nat_target = types::ExternalNatTarget {
-        internal_ip: match internal_group_ip {
-            IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
-            _ => panic!("Expected IPv6 address"),
-        },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x02, 0x68).into(),
-        vni: 104.try_into().unwrap(),
-    };
-
-    let external_entry = types::MulticastGroupCreateExternalEntry {
-        group_ip: external_group_ip.try_into().unwrap(),
-        tag: Some(TEST_TAG.to_string()),
-        internal_forwarding: types::ExternalInternalForwarding {
-            nat_target: nat_target.clone(),
-        },
-        external_forwarding: types::ExternalForwarding { vlan_id: Some(10) },
-        sources: None,
-    };
-
-    switch
-        .client
-        .multicast_group_create_external(&external_entry)
-        .await
-        .expect("Should create external group for NAT rollback test");
-
-    // Get initial external group state
-    let initial_external_group = switch
-        .client
-        .multicast_group_get(&external_group_ip)
-        .await
-        .expect("Should be able to get initial external group state");
-
-    // Get initial NAT table state
-    let initial_nat_table = switch
-        .client
-        .table_dump("Ingress.nat_ingress.ingress_ipv4_mcast", false)
-        .await
-        .expect("Should be able to dump NAT table");
-
-    // Attempt to update NAT target to invalid configuration that should fail
-    let invalid_nat_target = types::ExternalNatTarget {
-        internal_ip: match internal_group_ip {
-            IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
-            _ => panic!("Expected IPv6 address"),
-        },
-        // Invalid MAC (not multicast)
-        inner_mac: MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x00).into(),
-        vni: 300.try_into().unwrap(),
-    };
-
-    let invalid_update = types::MulticastGroupUpdateExternalEntry {
-        internal_forwarding: types::ExternalInternalForwarding {
-            nat_target: invalid_nat_target,
-        },
-        external_forwarding: types::ExternalForwarding { vlan_id: Some(10) },
-        sources: None,
-    };
-
-    // This should fail and trigger NAT rollback
-    let result = switch
-        .client
-        .multicast_group_update_external(
-            &external_group_ip.try_into().unwrap(),
-            &TEST_TAG,
-            &invalid_update,
-        )
-        .await;
-
-    // Verify the update failed
-    assert!(result.is_err(), "NAT update should have failed");
-
-    // Verify rollback worked - external group should be unchanged
-    let post_failure_external_group =
-        switch.client.multicast_group_get(&external_group_ip).await.expect(
-            "Should be able to get external group state after rollback",
-        );
-
-    // NAT target should be unchanged
-    let initial_group_inner = initial_external_group.into_inner();
-    let post_failure_group_inner = post_failure_external_group.into_inner();
-
-    let initial_nat = get_nat_target(&initial_group_inner);
-    let current_nat = get_nat_target(&post_failure_group_inner);
-
-    assert!(initial_nat.is_some(), "Initial group should have NAT target");
-    assert!(current_nat.is_some(), "Current group should have NAT target");
-
-    if let (Some(original), Some(current)) = (initial_nat, current_nat) {
-        assert_eq!(
-            current.vni, original.vni,
-            "VNI should be unchanged after rollback"
-        );
-        assert_eq!(
-            current.inner_mac, original.inner_mac,
-            "MAC should be unchanged after rollback"
-        );
-    }
-
-    // Verify NAT table state is unchanged
-    let post_nat_table = switch
-        .client
-        .table_dump("Ingress.nat_ingress.ingress_ipv4_mcast", false)
-        .await
-        .expect("Should be able to dump NAT table");
-
-    assert_eq!(
-        post_nat_table.entries.len(),
-        initial_nat_table.entries.len(),
-        "NAT table should be unchanged after rollback"
-    );
-
-    cleanup_test_group(switch, external_group_ip, &TEST_TAG).await.unwrap();
-    cleanup_test_group(switch, internal_group_ip, &TEST_TAG).await
-}
-
-#[tokio::test]
-#[ignore]
 async fn test_multicast_update_invalid_source_preserves_state() -> TestResult {
     let switch = &*get_switch().await;
 
@@ -7395,7 +7249,6 @@ async fn test_multicast_update_invalid_source_preserves_state() -> TestResult {
     let group_ip = IpAddr::V4(Ipv4Addr::new(232, 1, 1, 100)); // SSM range
     let nat_target = types::ExternalNatTarget {
         internal_ip: MULTICAST_NAT_IP.try_into().unwrap(),
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x01, 0x64).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -7735,7 +7588,6 @@ async fn test_source_filter_ipv4_collapses_to_any() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6"),
         },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x01, 0x64).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -7849,7 +7701,6 @@ async fn test_source_filter_ipv6_collapses_to_any() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6"),
         },
-        inner_mac: MacAddr::new(0x33, 0x33, 0x00, 0x00, 0x01, 0x00).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -7961,7 +7812,6 @@ async fn test_source_filter_update_to_any() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6"),
         },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x01, 0x65).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -8181,7 +8031,6 @@ async fn test_source_filter_cleanup_on_delete() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6"),
         },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x01, 0x66).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -8281,7 +8130,6 @@ async fn test_source_filter_empty_vec_normalizes_to_any() -> TestResult {
             IpAddr::V6(ipv6) => ipv6.try_into().unwrap(),
             _ => panic!("Expected IPv6"),
         },
-        inner_mac: MacAddr::new(0x01, 0x00, 0x5e, 0x01, 0x01, 0x67).into(),
         vni: 100.try_into().unwrap(),
     };
 
@@ -8383,7 +8231,6 @@ async fn test_update_nonexistent_group_returns_404() -> TestResult {
         internal_forwarding: types::ExternalInternalForwarding {
             nat_target: types::ExternalNatTarget {
                 internal_ip: "ff04::1".parse().unwrap(),
-                inner_mac: MacAddr::new(1, 0, 94, 0, 0, 1).into(),
                 vni: 100.try_into().unwrap(),
             },
         },
