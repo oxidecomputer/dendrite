@@ -43,7 +43,7 @@ fn set_ingress_uplink(s: &Switch, port: u16) -> DpdResult<()> {
     let match_key = IngressMatchKey { in_port: port };
     let action_data = IngressAction::UplinkPort;
 
-    match s.table_entry_add(TableType::UplinkIngress, &match_key, &action_data)
+    match s.table_entry_set(TableType::UplinkIngress, &match_key, &action_data)
     {
         Ok(_) => {
             info!(s.log, "set uplink on {}", port);
@@ -82,7 +82,7 @@ pub fn uplink_set(s: &Switch, port: u16) -> DpdResult<()> {
     let match_key = EgressMatchKey { out_port: port };
     let action_data = EgressAction::Allowed;
 
-    match s.table_entry_add(TableType::UplinkEgress, &match_key, &action_data) {
+    match s.table_entry_set(TableType::UplinkEgress, &match_key, &action_data) {
         Ok(_) => {
             info!(s.log, "set guest_traffic_allowed on {}", port);
             Ok(())
@@ -98,6 +98,7 @@ pub fn uplink_set(s: &Switch, port: u16) -> DpdResult<()> {
 }
 
 /// Remove an entry from the uplink tables.
+/// Returns Ok if the entry was not found.
 pub fn uplink_clear(s: &Switch, port: u16) -> DpdResult<()> {
     let ingress_cleared = match delete_ingress_uplink(s, port) {
         Ok(()) => true,

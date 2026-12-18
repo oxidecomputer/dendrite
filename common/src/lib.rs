@@ -11,6 +11,7 @@ use std::sync::Once;
 use std::time::Duration;
 use std::time::Instant;
 
+pub mod addr;
 pub mod attached_subnet;
 pub mod counters;
 pub mod logging;
@@ -21,6 +22,9 @@ pub mod table;
 
 pub mod illumos;
 mod smf;
+
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 pub use smf::{SmfError, SmfResult, is_smf_active};
 
