@@ -120,16 +120,65 @@ impl P4Config {
     }
 }
 
-// Use the p4 compiler to generate the p4 binary artifacts from our dpd/p4
-// source tree.
+// Build P4 code.
 pub fn build(
+    features: String,
+    app_name: String,
+    sde_location: String,
+    stages: Option<u8>,
+    release: bool,
+) -> Result<()> {
+    match features.as_str() {
+        "tofino_asic" => build_tofino_asic(app_name, sde_location, stages),
+        "softnpu" => build_softnpu(release),
+        x => Err(anyhow!("{x} has no p4 program to build")),
+    }
+}
+
+// Use the x4c compiler to generate the p4 binary artifacts from our
+// dpd/p4/softnpu source tree.
+fn build_softnpu(release: bool) -> Result<()> {
+    let root = super::project_root()?;
+    let tgt_path =
+        format!("{root}/target/proto/opt/oxide/dendrite/sidecar-lite");
+    println!("building p4 payload in: {tgt_path}");
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut args = vec!["build", "-p", "sidecar-lite"];
+    if release {
+        args.push("--release");
+    }
+    println!("op: {cargo} {args:?}");
+    let status = Command::new(&cargo)
+        .current_dir(&root)
+        .args(&args)
+        .status()
+        .with_context(|| format!("running '{cargo}'"))?;
+    if !status.success() {
+        return Err(anyhow!("p4 build failed"));
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let lib = "libsidecar_lite.so";
+    fs::create_dir_all(&tgt_path)?;
+    fs::copy(
+        format!("{root}/target/{profile}/{lib}"),
+        format!("{tgt_path}/{lib}"),
+    )
+    .with_context(|| format!("copying {lib} to {tgt_path}"))?;
+    Ok(())
+}
+
+// Use the p4 compiler to generate the p4 binary artifacts from our
+// dpd/p4/tofino_asic source tree.
+fn build_tofino_asic(
     app_name: String,
     sde_location: String,
     stages: Option<u8>,
 ) -> Result<()> {
     let root = super::project_root()?;
     let src_dir = match app_name.as_str() {
-        "sidecar" => format!("{root}/dpd/p4"),
+        "sidecar" => format!("{root}/dpd/p4/tofino_asic"),
         name => format!("{root}/{name}/p4"),
     };
 

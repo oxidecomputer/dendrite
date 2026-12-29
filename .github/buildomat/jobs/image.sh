@@ -80,6 +80,26 @@
 #: name = "swadm.sha256.txt"
 #: from_output = "/out/swadm.sha256.txt"
 #:
+#: [[publish]]
+#: series = "bin"
+#: name = "libsidecar_lite.so"
+#: from_output = "/out/libsidecar_lite.so"
+#:
+#: [[publish]]
+#: series = "bin"
+#: name = "libsidecar_lite.so.sha256.txt"
+#: from_output = "/out/libsidecar_lite.so.sha256.txt"
+#:
+#: [[publish]]
+#: series = "bin"
+#: name = "scadm"
+#: from_output = "/out/scadm"
+#:
+#: [[publish]]
+#: series = "bin"
+#: name = "scadm.sha256.txt"
+#: from_output = "/out/scadm.sha256.txt"
+#:
 
 set -o errexit
 set -o pipefail
@@ -139,6 +159,15 @@ function build() {
     fi
     banner build "$NAME"
     ptime -m cargo build --release --verbose --features "$DPD_FEATURES" --bin dpd
+    if [ "$NAME" = "softnpu" ]; then
+        ptime -m cargo xtask codegen --features softnpu --release
+        ptime -m cargo build --release --verbose --bin scadm
+        cp target/proto/opt/oxide/dendrite/sidecar-lite/libsidecar_lite.so /out
+        cp target/release/scadm /out
+        for f in libsidecar_lite.so scadm; do
+            digest -a sha256 "/out/$f" > "/out/$f.sha256.txt"
+        done
+    fi
 
     banner package "$NAME"
     ptime -m cargo xtask dist --format omicron --release --features "$FEATURE"

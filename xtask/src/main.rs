@@ -80,6 +80,10 @@ enum XtaskCommands {
     Openapi(external::External),
     /// compile a p4 program
     Codegen {
+        /// tofino_asic or softnpu
+        #[clap(long, default_value = "tofino_asic")]
+        features: String,
+
         /// name of p4 program to build
         #[clap(short, default_value = "sidecar")]
         name: String,
@@ -91,6 +95,10 @@ enum XtaskCommands {
         /// pipeline stages to build for
         #[clap(long)]
         stages: Option<u8>,
+
+        /// build release bits
+        #[clap(short, long)]
+        release: bool,
     },
     /// build an installable dataplane controller package
     Dist {
@@ -269,8 +277,8 @@ async fn main() {
     if let Err(e) = match task.subcommand {
         XtaskCommands::Openapi(external) => external
             .exec_bin("dendrite-dropshot-apis", "dendrite-dropshot-apis"),
-        XtaskCommands::Codegen { name, sde, stages } => {
-            codegen::build(name, sde, stages)
+        XtaskCommands::Codegen { features, name, sde, stages, release } => {
+            codegen::build(features, name, sde, stages, release)
         }
         XtaskCommands::Dist { features, names, release, format } => {
             plat::dist(features, names, release, format).await
