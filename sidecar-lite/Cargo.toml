@@ -1,0 +1,23 @@
+[package]
+name = "sidecar-lite"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "sidecar_lite"
+crate-type = ["dylib"]
+
+[dependencies]
+bitvec.workspace = true
+colored.workspace = true
+num.workspace = true
+p4-macro.workspace = true
+p4rs.workspace = true
+usdt.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+p4-test.workspace = true
+pnet.workspace = true
+pnet_macros.workspace = true
+pnet_macros_support.workspace = true

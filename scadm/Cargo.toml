@@ -1,0 +1,22 @@
+[package]
+name = "scadm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anstyle.workspace = true
+base64.workspace = true
+clap.workspace = true
+errno.workspace = true
+libc.workspace = true
+macaddr.workspace = true
+num.workspace = true
+oxide-tokio-rt.workspace = true
+p4rs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+softnpu-lib.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[target.'cfg(target_os = "illumos")'.dependencies]
+softnpu-client.workspace = true

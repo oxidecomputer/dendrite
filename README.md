@@ -23,13 +23,20 @@ path.
 ### p4
 
 The first step is building the p4 program that runs on the Tofino ASIC. This is
-`dpd/p4/sidecar.p4`, and must be compiled using the Tofino p4 compiler included
-in the SDE.
+`dpd/p4/tofino_asic/sidecar.p4`, and must be compiled using the Tofino p4
+compiler included in the SDE.
 
 To build the p4 program:
 
 ```
 $ cargo xtask codegen [ -n <p4 program name> ] [--sde <sde directory> ]
+```
+
+The p4 program for SoftNPU is `dpd/p4/softnpu/sidecar-lite.p4`. It is compiled
+with `x4c`, through the `sidecar-lite` crate, into `libsidecar_lite.so`:
+
+```
+$ cargo xtask codegen --features softnpu [ --release ]
 ```
 
 The Tofino model is not yet available for `illumos`/`helios`.  To run the

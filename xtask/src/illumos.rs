@@ -243,7 +243,11 @@ pub async fn dist(
     let proto_root = "target/proto";
     let opt_root = format!("{}/opt/oxide/dendrite", &proto_root);
     let bin_root = format!("{opt_root}/bin");
-    let p4_root = format!("{opt_root}/sidecar");
+    let softnpu = asic.as_deref() == Some("softnpu");
+    let p4_root = match softnpu {
+        true => format!("{opt_root}/sidecar-lite"),
+        false => format!("{opt_root}/sidecar"),
+    };
 
     // The sidecar binary should be built in the proto area
     if !Path::new(&p4_root).exists() {
@@ -255,7 +259,15 @@ pub async fn dist(
     // populate the rest of the proto area
     collect_binaries(&names, release, &bin_root)?;
     collect_misc(proto_root)?;
-    collect_sde(proto_root, &p4_root)?;
+    if softnpu {
+        let src = match release {
+            true => "./target/release",
+            false => "./target/debug",
+        };
+        collect(src, &bin_root, vec!["scadm"])?;
+    } else {
+        collect_sde(proto_root, &p4_root)?;
+    }
 
     match format {
         DistFormat::Omicron => omicron_package(asic).await,
